@@ -1,0 +1,5 @@
+# HedyScan API Scanner - Python 依赖
+# 作者：by_皓月
+requests
+beautifulsoup4
+PyYAML

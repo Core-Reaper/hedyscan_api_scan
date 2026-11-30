@@ -1,0 +1,69 @@
+# HedyScan API Scanner 配置文件
+# 作者：by_皓月
+
+# 并发扫描的目标数量（同时处理几个target）
+concurrency: 5
+
+# 单次HTTP请求超时时间（秒），同时用作puppeteer导航超时基数
+request_timeout: 15
+
+# 静态解析0条结果时，是否自动降级为puppeteer动态抓包
+enable_dynamic: true
+
+# puppeteer页面加载/点击后，额外等待捕获请求的时长（毫秒）
+puppeteer_wait_ms: 3000
+
+# 登录/表单触发按钮的CSS选择器，用于动态抓包阶段自动点击触发接口请求
+# 留空表示不执行点击，例如: "#login-btn" 或 ".btn-login"
+login_button_selector: ""
+
+# 静态解析中懒加载chunk/异步bundle的最大递归下载深度，避免无限递归
+max_chunk_depth: 2
+
+# 单个JS体积上限（KB），超出直接跳过，避免超大bundle拖垮内存
+max_js_size_kb: 20480
+
+# 单页最多处理的内联<script>块数，超出只处理前N个
+max_inline_js: 60
+
+# 请求使用的User-Agent
+user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+
+# ============================================================
+# 未授权访问检测（仅在已获授权的测试/渗透环境中使用）
+# ============================================================
+
+# 是否开启未授权访问检测（默认关闭，需显式设置为 true 才生效）
+enable_unauth_scan: true
+
+# 只对这些HTTP方法的接口发起未授权测试请求；避免对 POST/DELETE 等有副作用的方法随意发包
+unauth_test_methods:
+  - GET
+  - POST
+  - PUT
+
+
+# 单次运行最多测试的接口数量上限（超出部分跳过）
+unauth_max_apis: 300
+
+# 响应体长度短于该值（字符数）时不参与"数据特征/相似度"判断，减少空响应误报
+unauth_min_body_len: 10
+
+# 已登录态的请求头；填写后会额外做"带认证/不带认证"对比，响应高度相似时认定为未授权。
+# 留空则仅做状态码+关键词判断（无需登录凭据）。
+# 示例:
+#   unauth_auth_headers:
+#     Cookie: "JSESSIONID=xxxx; token=yyyy"
+#     Authorization: "Bearer eyJhbGci..."
+unauth_auth_headers: {}
+
+# 命中以下关键词时，认为接口返回了真实业务数据（疑似未授权）
+# 可根据目标系统的实际响应结构调整
+unauth_data_keywords:
+  - '"data"'
+  - '"total"'
+  - '"list"'
+  - '"rows"'
+  - '"code":0'
+  - '"code":200'
+  - '"success":true'
