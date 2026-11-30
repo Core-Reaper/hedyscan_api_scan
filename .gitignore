@@ -15,8 +15,10 @@ venv/
 # Output
 output/
 
-# IDE
+# IDE and editor files
 .trae/
+.qoder/
+.screenshots/
 .idea/
 .vscode/
 *.swp
