@@ -58,15 +58,35 @@ unauth_min_body_len: 10
 unauth_auth_headers: {}
 
 # 命中以下关键词时，认为接口返回了真实业务数据（疑似未授权）
-# 可根据目标系统的实际响应结构调整
+# 匹配对 空白/大小写 不敏感（"code": 0 也能命中 "code":0），可根据目标实际响应结构增删
 unauth_data_keywords:
+  # 数据容器字段（列表/记录类）
   - '"data"'
-  - '"total"'
   - '"list"'
   - '"rows"'
+  - '"records"'
+  - '"items"'
+  - '"result"'
+  - '"results"'
+  - '"content"'
+  - '"details"'
+  # 分页字段
+  - '"total"'
+  - '"totalCount"'
+  - '"totalElements"'
+  - '"totalPages"'
+  - '"pageNum"'
+  - '"pageSize"'
+  - '"pages"'
+  # 成功信封（code/errno 为 0 或 200）
   - '"code":0'
+  - '"code":"0"'
   - '"code":200'
+  - '"code":"200"'
+  - '"errcode":0'
+  - '"errno":0'
   - '"success":true'
+  - '"status":"ok"'
 
 # ============================================================
 # 敏感信息检测（挖掘 JS 中硬编码的密钥/口令/内网资产等泄露）

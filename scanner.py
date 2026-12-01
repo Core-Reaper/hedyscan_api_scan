@@ -50,7 +50,19 @@ DEFAULT_CONFIG = {
     "unauth_max_apis": 300,               # 单次运行最多测试的接口数量上限
     "unauth_min_body_len": 10,            # 响应体短于该长度时不参与"数据特征/相似度"判断，减少空响应误报
     "unauth_auth_headers": {},            # 已登录态的请求头，例如 {"Cookie": "xxx=yyy", "Authorization": "Bearer xxx"}；留空则不做"带认证/不带认证"对比
-    "unauth_data_keywords": ['"data"', '"total"', '"list"', '"rows"', '"code":0', '"code":200', '"success":true'],
+    # 命中以下关键词时，认为接口返回了真实业务数据（疑似未授权）。
+    # 匹配对空白/大小写不敏感（"code": 0 也能命中 "code":0），可继续按目标实际情况增删。
+    "unauth_data_keywords": [
+        # 数据容器字段（列表/记录类）
+        '"data"', '"list"', '"rows"', '"records"', '"items"',
+        '"result"', '"results"', '"content"', '"details"',
+        # 分页字段
+        '"total"', '"totalcount"', '"totalelements"', '"totalpages"',
+        '"pagenum"', '"pagesize"', '"pages"',
+        # 成功信封（code/errno 为 0 或 200）
+        '"code":0', '"code":"0"', '"code":200', '"code":"200"',
+        '"errcode":0', '"errno":0', '"success":true', '"status":"ok"',
+    ],
 
     # ---- 敏感信息泄露检测（从JS源码中提取密钥/口令/内网资产等） ----
     "enable_secret_scan": True,           # 是否开启敏感信息检测
@@ -1612,6 +1624,32 @@ def _is_json_data(body):
     return False, ""
 
 
+def _match_data_keywords(body, kws):
+    """匹配业务数据关键词，对空白/大小写不敏感。
+
+    兼容 "code":0 / "code": 0 / "Code":0 等不同写法（pretty-print 的 JSON 很常见），
+    避免因格式差异漏判。返回命中的关键词列表。
+    """
+    if not body or not kws:
+        return []
+    hits = []
+    pending = []
+    for kw in kws:
+        k = str(kw)
+        if k in body:
+            hits.append(k)
+        else:
+            pending.append(k)
+    if pending:
+        # 仅在有未命中项时才做归一化（去空白+小写），避免大响应体的无谓开销
+        compact = re.sub(r"\s+", "", body).lower()
+        for k in pending:
+            kc = re.sub(r"\s+", "", k).lower()
+            if kc and kc in compact:
+                hits.append(k)
+    return hits
+
+
 def _judge_unauth(status, body, final_url, target_url, cfg):
     """
     根据状态码、响应体内容、实际落地URL判断未授权访问风险等级。
@@ -1659,7 +1697,7 @@ def _judge_unauth(status, body, final_url, target_url, cfg):
         if is_data:
             # 再检查是否命中业务关键词
             kws = cfg.get("unauth_data_keywords") or []
-            hit = [kw for kw in kws if kw in body]
+            hit = _match_data_keywords(body, kws)
             if hit:
                 return "高风险", "HTTP 200 + %s + 数据特征: %s" % (data_reason, ", ".join(hit[:3]))
             else:
@@ -1667,7 +1705,7 @@ def _judge_unauth(status, body, final_url, target_url, cfg):
         
         # 命中业务数据关键词 → 高风险
         kws = cfg.get("unauth_data_keywords") or []
-        hit = [kw for kw in kws if kw in body]
+        hit = _match_data_keywords(body, kws)
         if hit:
             return "高风险", "HTTP 200 + 数据特征命中: %s" % ", ".join(hit[:3])
         
@@ -1799,7 +1837,7 @@ def unauth_scan(target_url, api_rows, cfg):
                     min_len = int(cfg.get("unauth_min_body_len", 10))
                     # 条件加严：两次都200 + 认证后有实质内容 + 相似度>0.90 + 无认证后仍有数据特征
                     kws = cfg.get("unauth_data_keywords") or []
-                    auth_has_data = any(kw in body_auth for kw in kws)
+                    auth_has_data = bool(_match_data_keywords(body_auth, kws))
                     if (sim > 0.90 and status_auth == 200 and status_no == 200
                             and len(body_auth.strip()) >= min_len and auth_has_data):
                         risk = "高风险"
