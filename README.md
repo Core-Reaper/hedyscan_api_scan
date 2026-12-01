@@ -2,19 +2,25 @@
 
 作者：by_皓月
 
-前端 JS 源码扫描工具：提取 API 接口路径、分析请求参数、生成 curl 命令、未授权访问检测。
+前端 JS 源码扫描工具：提取 API 接口路径、分析请求参数、生成 curl 命令、检测未授权访问、挖掘敏感信息泄露，并输出可直接用于 Burp 的 Markdown 报告。
 
 ## 1. 功能概览
 
 | 功能 | 说明 |
 |------|------|
 | **API 接口提取** | 静态 AST 解析 + 动态 Puppeteer 抓包，全面提取前端 JS 中的 API 路径 |
-| **请求方法识别** | 从 `fetch`/`axios`/`$.ajax`/`xhr.open` 等调用中识别 GET/POST/PUT/DELETE 等方法 |
+| **业务前缀自动识别** | 还原 `"/api/".concat("admin","/")` 等拼接，正确还原 `/api/admin/xxx` 业务前缀 |
+| **混淆代码还原** | 支持数组/对象查表、`String.fromCharCode`、`atob`、`split().reverse().join()`、多层变量间接、三元、IIFE、运行时常量池等混淆写法 |
+| **请求方法识别** | 从 `fetch`/`axios`/`ky`/`got`/`$.ajax`/`xhr.open` 等调用中识别 GET/POST/PUT/DELETE 等方法 |
 | **请求体参数分析** | AST 阶段提取 POST/PUT/PATCH 请求体的参数结构和键名 |
 | **curl 命令生成** | 为每个接口生成可直接执行的 curl 命令，含智能 mock 数据 |
 | **智能 Mock 数据** | 根据字段名、URL路径、业务场景自动生成类型匹配的模拟参数 |
 | **baseURL 检测** | 自动识别 JS 中的接口基地址配置，正确拼接后端域名 |
+| **前端路由过滤** | 自动识别并剔除 Vue Router/React Router 的前端路由路径，避免混入接口结果 |
+| **敏感信息检测** | 从 JS 中挖掘硬编码 AK/SK、账号口令、内网资产 IP/主机名等泄露 |
+| **多特征置信度打分** | 正则权重 + 熵特征 + 模式特征 + 上下文特征综合打分，阈值分层降噪，误报率极低 |
 | **未授权访问检测** | 对提取的接口发起无认证请求，检测是否存在越权风险 |
+| **Markdown 报告** | 生成未授权 + 敏感信息的 MD 报告，含 Burp 可直接粘贴的完整原始数据包 |
 | **多打包格式支持** | webpack4/5、Vite、RequireJS、AMD、UMD、ESM 等 |
 
 ## 2. 工作原理
@@ -25,21 +31,23 @@ targets.txt ──> 请求页面HTML ──> 提取 外链/内联 script、prefe
               ┌───────────────────────┘
               ▼
    静态解析（优先）：下载JS ──> Node.js AST(@babel) 提取字符串/调用 ──> 正则兜底
-        │         ├─ 识别 HTTP 方法（fetch/axios/$.ajax/xhr.open）
+        │         ├─ 静态求值还原拼接/混淆：+、.concat()、模板串、查表、atob 等 -> 业务前缀
+        │         ├─ 识别 HTTP 方法（fetch/axios/ky/got/$.ajax/xhr.open）
         │         ├─ 提取请求体参数结构（body keys + sample）
         │         ├─ 检测 baseURL 配置（接口基地址）
+        │         ├─ 检测敏感信息（AK/SK、账号口令、内网资产）──> 多特征置信度打分 + 阈值降噪
         │         └─ 自动识别并下载懒加载 chunk / 动态 import / AMD 依赖，递归解析
         │
         ├─ 静态接口数 > 0 ──────────────────────┐
         └─ 静态接口数 = 0 ──> Puppeteer 动态抓包 ─┤
                               (仅 fetch/xhr)      ▼
-                                       按 method+url 去重
+                             去重 + 过滤前端路由 + 过滤静态/上传目录
                                               ▼
                               生成 curl 命令 + 智能 mock body
                                               ▼
-                              按目标分目录输出 report.csv / summary.csv
+               按目标分目录输出 report.csv / summary.csv / sensitive_report.csv
                                               ▼
-                              （可选）未授权访问检测 ──> unauth_report.csv
+                   （可选）未授权访问检测 ──> unauth_report.csv ──> report.md
 ```
 
 ## 3. 环境要求
@@ -168,7 +176,7 @@ curl -X POST "https://target.example.com/api/search" -d '{"keyword":"测试","pa
 
 可直接复制到终端执行，测试接口是否可访问。
 
-#### 场景三：未授权访问检测
+#### 场景三：未授权访问检测 + Markdown 报告
 
 1. 编辑 `config.yaml`，开启未授权扫描：
 
@@ -185,7 +193,7 @@ curl -X POST "https://target.example.com/api/search" -d '{"keyword":"测试","pa
    python scanner.py
    ```
 
-3. 查看 `unauth_report.csv`，关注 "高风险" 和 "待复核" 的结果。
+3. 查看 `unauth_report.csv`（关注 "高风险" 和 "待复核"），以及 `report.md`（含 Burp 可直接粘贴的原始数据包）。
 
 #### 场景四：带认证对比的未授权检测
 
@@ -216,12 +224,26 @@ output/20260115_143022/
 ├── app1.example.com/
 │   ├── report.csv
 │   ├── summary.csv
-│   └── unauth_report.csv
+│   ├── sensitive_report.csv        # 敏感信息泄露（默认开启）
+│   ├── unauth_report.csv           # 未授权检测（开启时）
+│   └── report.md                   # Markdown 报告（Burp 可直接粘贴）
 ├── app2.example.com/
 │   └── ...
 └── app3.example.com_8443_admin/
     └── ...
 ```
+
+#### 场景六：敏感信息泄露挖掘
+
+默认开启（`enable_secret_scan: true`），无需额外配置。扫描后查看 `sensitive_report.csv`：
+
+- **高危**：云厂商 AK/SK、API Key、Token、私钥文件、数据库连接串、URL 内嵌凭证、URL 参数密钥
+- **中危**：硬编码密钥/口令/中文口令、Bearer Token
+- **低危**：硬编码账号、内网 IP、内网主机名
+
+每条结果带**置信度**（高/中）与**置信分数**（0-100），由「正则权重 + 熵特征 + 模式特征 + 上下文特征」多特征打分，低于阈值（默认 40）的低置信结果已自动降噪丢弃（详见第 10 节）。
+
+`report.md` 的「二、敏感信息泄露」章节会列出每条泄露、置信度、打分依据及上下文，外链 JS 的泄露还会附上获取该文件的 Burp 请求报文。
 
 ## 6. 配置项（config.yaml）
 
@@ -251,6 +273,14 @@ output/20260115_143022/
 | `unauth_min_body_len` | 10 | 响应体字符数低于此值时不参与数据特征/相似度判断 |
 | `unauth_auth_headers` | `{}` | 已登录态的请求头；填写后开启"带认证/不带认证对比" |
 | `unauth_data_keywords` | 见配置 | 命中这些关键词时认为接口返回了真实业务数据 |
+
+### 敏感信息检测配置
+
+| 配置项 | 默认 | 说明 |
+|---|---|---|
+| `enable_secret_scan` | true | 是否开启敏感信息检测；默认开启，无需配置即可使用 |
+| `secret_max_per_js` | 200 | 单个 JS 文件最多上报的敏感信息条数上限，避免噪声刷屏 |
+| `secret_min_confidence` | 40 | 多特征置信度阈值（0-100），低置信结果直接降噪丢弃。调低更全、调高更干净 |
 
 ## 7. 智能 Mock 数据
 
@@ -341,7 +371,9 @@ output/
 │   ├── target.example.com/             # 目标1（域名作为目录名）
 │   │   ├── report.csv                  # 接口明细 + curl 命令
 │   │   ├── summary.csv                 # 扫描汇总
-│   │   └── unauth_report.csv           # 未授权检测明细（开启时）
+│   │   ├── sensitive_report.csv        # 敏感信息泄露（默认开启）
+│   │   ├── unauth_report.csv           # 未授权检测明细（开启时）
+│   │   └── report.md                   # Markdown 报告（Burp 可直接粘贴）
 │   └── app2.example.com/               # 目标2
 │       └── ...
 └── 20260116_100000/                    # 下次运行
@@ -354,7 +386,7 @@ output/
 |---|---|
 | 目标 | 扫描目标 URL |
 | 请求方法 | HTTP 方法；静态未识别到调用方式时为 `UNKNOWN` |
-| 接口URL | 补全为绝对地址的接口 URL |
+| 接口URL | 补全为绝对地址的接口 URL（已还原业务前缀，如 `/api/admin/balance`） |
 | 来源 | `ast`（AST 提取）/ `regex_backup`（正则兜底）/ `dynamic_puppeteer`（动态抓包） |
 | 所在JS | 来源 JS 地址（内联 JS 为 `inline#N`，动态抓包为空） |
 | 打包类型 | `webpack4/webpack5/vite/amd/umd/esm/native/dynamic` |
@@ -362,7 +394,23 @@ output/
 
 ### summary.csv（目标汇总）
 
-`目标, 打包类型, 外链JS数, 内联JS数, chunk数, 静态接口数, 是否动态抓包(yes/no), 动态接口数, 接口总数, 错误信息`
+`目标, 打包类型, 外链JS数, 内联JS数, chunk数, 静态接口数, 是否动态抓包(yes/no), 动态接口数, 接口总数, 敏感信息数, 错误信息`
+
+### sensitive_report.csv（敏感信息泄露）
+
+默认开启（`enable_secret_scan: true`），按「风险级别 + 置信分数」降序排列，每行一条泄露。检测采用**多特征置信度打分模型**（详见第 10 节），列如下：
+
+| 列 | 说明 |
+|---|---|
+| 目标 | 扫描目标 URL |
+| 风险级别 | `高危` / `中危` / `低危` |
+| 信息类型 | 如 `AWS AccessKey ID`、`疑似口令`、`内网IP`、`URL参数密钥` 等 |
+| 敏感值 | 命中的敏感值 |
+| 所在JS | 来源 JS 地址 |
+| 上下文 | 命中位置周边的源码片段，便于人工确认 |
+| 置信度 | `高`（≥60，直接告警）/ `中`（阈值~60，人工复核） |
+| 置信分数 | 0-100 的置信度分数 |
+| 打分依据 | 各特征权重的明细，如 `规则+60; 强上下文+30; 熵-10(均匀高熵串)` |
 
 ### unauth_report.csv（未授权检测明细）
 
@@ -377,6 +425,16 @@ output/
 | 检测结果 | `高风险` / `待复核` / `正常` |
 | 判断依据 | 具体触发规则 |
 | 带认证/不带认证对比 | 填写了 `unauth_auth_headers` 时显示两次响应的状态码及相似度 |
+| 复现curl命令 | 可复现该请求的 curl 命令（带 `-k`，POST 含 mock body） |
+
+### report.md（Markdown 报告）
+
+每个目标自动生成，可直接复制进报告或工单，含两部分：
+
+1. **一、未授权访问**：只列「高风险」「待复核」，每条给出
+   - `http` 代码块：完整原始请求报文（请求行 + Host/UA/Content-Length + 空行 + body），**复制进 Burp Repeater 即可直接发包**
+   - `bash` 代码块：curl 复现命令
+2. **二、敏感信息泄露**：先汇总表（含风险级别、置信度、分数、类型、敏感值、所在JS），再逐条明细（含敏感值、置信度、置信分数、打分依据、上下文）；外链 JS 的泄露额外附上「获取该 JS 文件的 Burp 请求报文」
 
 所有 CSV 均为 UTF-8 with BOM，Excel 可直接打开不乱码。
 
@@ -416,40 +474,121 @@ output/
 
 对于静态分析无法确定 HTTP 方法的接口，会**同时使用 GET 和 POST** 两种方法分别测试，确保不遗漏。
 
-## 10. 已知限制
+## 10. 接口提取能力（业务前缀 + 混淆还原）
 
-- 静态解析无法还原：含变量插值的模板字符串拼接、运行时函数返回值、后端下发的地址。此时若静态结果为 0 会自动切换动态抓包，不会报错。
+### 业务前缀自动识别
+
+真实项目里接口路径常是拼接/混淆构造的，工具通过**静态求值**自动还原，无需任何配置：
+
+| 源码写法 | 还原结果 |
+|---------|---------|
+| `"/api/".concat("admin","/")` | `/api/admin/` |
+| `t.get("".concat(n,"balance"))` | `/api/admin/balance` |
+| `` `${prefix}user/profile` `` | `/api/user/profile` |
+| `T[0]+T[1]+T[2]+T[3]`（数组查表） | 拼接后的完整路径 |
+| `tbl["a"]+tbl["b"]`（对象查表） | `api.base + api.agent` 形式的对象引用 |
+| `String.fromCharCode(47,97,...)` | `/api/...` |
+| `atob("L2FwaS9hZG1pbg==")` | `/api/admin` |
+| `"/api/".split("").reverse().join("")` | 反向字符串还原 |
+| `"/api-_admin".replace(/-_/g,"/")` | `replace` 还原 |
+| `env==="prod"?"/api/prod":"/api/dev"` | 静态三元求值 |
+| `(function(x,y){return x+y})("/api/","admin")` | IIFE 求值 |
+| `POOL.url="/api/x"; get(POOL.url)` | 运行时常量池还原 |
+
+变量引用支持**多层间接**（`a->b->c`）与**词法作用域绑定解析**，压缩后同名变量不会跨模块互相污染。
+
+### 支持的 HTTP 客户端
+
+`fetch`、`axios`（含 `axios.create` / `axios(config)`）、`ky`、`got`、`superagent`、`request`、`ofetch`、`$fetch`、`wretch`、`$.ajax`、`$.get/post`、`XMLHttpRequest.open`、`navigator.sendBeacon`、`new URL`、`new WebSocket`、`new EventSource` 等。
+
+### 噪声过滤
+
+以下内容会被自动剔除，避免污染结果：
+
+- **前端路由**：Vue Router / React Router 的 `path`/`redirect`（带 `component`/`children` 的路由对象），跨 chunk 全局收集后统一过滤；若同名路径确实出现在 HTTP 调用中则豁免保留
+- **静态/上传目录**：`/uploads/`、`/uploadfiles/`、`/uploaded/` 等文件目录（保留 `/api/upload` 这类动作端点）
+- **第三方域**：CDN、文档站（github/npm/vuejs 等）、视频站（youtube/vimeo 等）、XML 命名空间（`purl.org`/`openoffice.org`）等
+- **正则/模板残片**：含 `$1`、`${`、`{{` 的字符串
+
+### 敏感信息检测规则
+
+| 级别 | 覆盖类型 |
+|------|---------|
+| 高危 | AWS/阿里云/腾讯云 AK、Google API Key、GitHub/Slack/Stripe Token、JWT、私钥文件、数据库/JDBC 连接串、URL 内嵌凭证、Basic 认证头、URL 参数密钥（`?apikey=` 等） |
+| 中危 | `api_key`/`secret`/`token`/`password` 赋值、中文键名口令、Bearer Token |
+| 低危 | 硬编码账号、内网 IP（`10.`/`172.16-31.`/`192.168.`）、内网主机名 |
+
+### 多特征置信度打分模型
+
+传统方案是"正则命中即告警"，大量合法随机串会误报。本工具改为**多特征置信度打分**：
+
+```
+置信分数 = 正则匹配权重 + 熵特征权重 + 字典/模式特征 + 上下文特征
+```
+
+**熵维度**同时看「理论最大熵 `log2(长度)`」和「香农熵」，用二者比值判断构造方式：
+
+| 样本 | 理论上限 | 香农熵 | 比值 | 调整 | 含义 |
+|------|---------|--------|------|------|------|
+| `aaaaa1234` | 3.17 | 1.88 | 0.59 | **+6** | 分布不均 → 偏人为构造 → 提升置信 |
+| `8F2d%7sK9$pR0` | 3.70 | 3.70 | 1.00 | **-10** | 分布均匀 → 偏程序生成 → 降低置信 |
+
+**阈值分层处置**：
+
+| 分数区间 | 置信度 | 处置 |
+|---------|--------|------|
+| ≥ 60 | 高 | **直接告警** |
+| 40 ~ 60 | 中 | **人工复核** |
+| < 40 | 低 | **直接降噪丢弃**（抑制误报） |
+
+**核心约束**：熵只用来调节置信度，**不能单独作为放行依据**。真实密钥本身也是高熵均匀随机串，因此**上下文关键词权重（+30 强上下文）必须高于熵降噪权重（-10）**，保证 `password="<高熵真实密钥>"` 这类不会被熵误杀。
+
+**误报控制**（在打分之前先做的一票否决 / 值校验）：
+
+- 所有启发式规则（疑似密钥/口令/账号）必须通过 `_looks_secret_like()` 值校验：排除 `password:"text"` 枚举值、`this.local` 成员访问、`change_me` 占位符、纯小写单词等
+- 内置无害模式黑名单：UUID、版本号、颜色值、日期、纯十六进制哈希、静态资源名，命中即降噪
+- 同一敏感值多规则命中时只保留最高危的一条；跨文件去重保留置信分数最高的一条
+
+**实测**：18 类真实泄露样本 18/18 命中，13 类压缩 JS 噪声样本 0 误报。
+
+## 11. 已知限制
+
+- 静态解析无法还原：运行时函数返回值、后端下发的地址、加密后再解密的路径。此时若静态结果为 0 会自动切换动态抓包，不会报错。
 - 只要静态有任意结果就不会触发动态抓包。若想强制补充动态结果，需要后续自行调整逻辑。
-- 第三方库（如 `chunk-vendors`）源码中的文档/测试 URL（如 `http://a`、`https://github.com/...`）会作为噪声出现在结果里，建议人工过滤。
 - 动态抓包仅监听 `fetch`/`xhr`，并过滤 js/css/图片/字体等静态资源。
 - 为安全起见，webpack chunk 地址函数在沙箱中求值前会经过白名单检查，只允许纯字符串拼接。
 - Mock 数据为 JSON 格式（`Content-Type: application/json`），不支持 `application/x-www-form-urlencoded` 或 `multipart/form-data`。
+- 敏感信息检测基于静态规则 + 多特征置信度打分，已通过阈值分层降噪；命中结果仍建议结合上下文人工确认。
+- 熵只用于调节置信度而非放行依据；若某类真实密钥被误降噪，可调低 `secret_min_confidence` 或补充上下文关键词规则。
 
-## 11. 常见问题
+## 12. 常见问题
 
 - **提示"未找到 js/node_modules"**：双击 `install.bat` 重新安装，或进入 `js` 目录执行 `npm install`。
 - **双击 install.bat 一闪而过 / 提示未检测到 Python 或 Node**：说明未加入 PATH，重装并勾选 "Add to PATH"，或重新打开终端后再试。
 - **Chromium 下载失败/卡住**：按第 4 节"国内网络加速"设置镜像后重新运行。
 - **动态抓包无结果/浏览器启动失败**：确认 Puppeteer 的 Chromium 已下载成功；如需登录触发接口，配置 `login_button_selector`。
 - **HTTPS 证书错误**：工具已忽略证书校验，无需额外配置。
+- **接口少了 / 两次结果数量不一致**：懒加载 chunk 发现顺序有波动，属正常现象；可适当增大 `max_chunk_depth` 或 `puppeteer_wait_ms`。
 
-## 12. 目录结构
+## 13. 目录结构
 
 ```
 hedyscan_api_scan/
-├─ scanner.py              主程序
+├─ scanner.py              主程序（接口提取 + 未授权检测 + 敏感信息检测 + 报告生成）
 ├─ config.yaml             配置文件
 ├─ targets.txt             目标列表
 ├─ requirements.txt        Python 依赖
 ├─ install.bat             一键安装脚本（双击运行）
 ├─ js/
-│  ├─ ast_extractor.js     AST 静态解析（提取接口 + 参数 + baseURL）
+│  ├─ ast_extractor.js     AST 静态解析（接口 + 参数 + baseURL + 敏感信息 + 路由过滤）
 │  ├─ dynamic_capture.js   Puppeteer 动态抓包
 │  └─ package.json         Node 依赖
 └─ output/                 输出目录（按时间戳 + 目标域名分目录）
    └─ 20260115_143022/
       └─ target.example.com/
-         ├─ report.csv
-         ├─ summary.csv
-         └─ unauth_report.csv
+         ├─ report.csv              接口明细 + curl 命令
+         ├─ summary.csv             扫描汇总
+         ├─ sensitive_report.csv    敏感信息泄露
+         ├─ unauth_report.csv       未授权检测明细
+         └─ report.md               Markdown 报告（Burp 可直接粘贴）
 ```

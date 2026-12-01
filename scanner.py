@@ -9,6 +9,7 @@ import argparse
 import csv
 import difflib
 import json
+import math
 import os
 import re
 import shutil
@@ -50,7 +51,356 @@ DEFAULT_CONFIG = {
     "unauth_min_body_len": 10,            # 响应体短于该长度时不参与"数据特征/相似度"判断，减少空响应误报
     "unauth_auth_headers": {},            # 已登录态的请求头，例如 {"Cookie": "xxx=yyy", "Authorization": "Bearer xxx"}；留空则不做"带认证/不带认证"对比
     "unauth_data_keywords": ['"data"', '"total"', '"list"', '"rows"', '"code":0', '"code":200', '"success":true'],
+
+    # ---- 敏感信息泄露检测（从JS源码中提取密钥/口令/内网资产等） ----
+    "enable_secret_scan": True,           # 是否开启敏感信息检测
+    "secret_max_per_js": 200,             # 单个JS最多保留的敏感信息条数，防止噪声爆炸
+    "secret_min_confidence": 40,          # 多特征置信度阈值(0-100)，低于此值直接降噪丢弃
 }
+
+# ---------------------------------------------------------------- 敏感信息检测
+# 每条规则: (类型, 风险级别, 正则, 取值捕获组索引, 说明)
+# 捕获组索引: 0=整个匹配; >0=取该分组(用于"key=value"这类只想保留 value 的场景)
+SECRET_RULES = [
+    # --- 高危：云厂商/平台密钥、凭证文件、连接串 ---
+    ("AWS AccessKey ID", "高危", re.compile(r"\bAKIA[0-9A-Z]{16}\b"), 0, "AWS 访问密钥ID"),
+    ("AWS SecretKey", "高危", re.compile(r"""(?i)aws[_\-]?(?:secret|sk)[_\-]?(?:access)?[_\-]?key["'\s]{0,4}[:=]\s*["']([0-9A-Za-z/+]{40})["']"""), 1, "AWS 密钥"),
+    ("阿里云 AccessKey", "高危", re.compile(r"\bLTAI[0-9A-Za-z]{12,20}\b"), 0, "阿里云 AccessKeyID"),
+    ("腾讯云 SecretId", "高危", re.compile(r"\bAKID[0-9A-Za-z]{13,32}\b"), 0, "腾讯云 SecretId"),
+    ("Google API Key", "高危", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b"), 0, "Google API密钥"),
+    ("Google OAuth ID", "高危", re.compile(r"\b[0-9]{10,}-[0-9A-Za-z_]{20,}\.apps\.googleusercontent\.com\b"), 0, ""),
+    ("GitHub Token", "高危", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{36}\b"), 0, ""),
+    ("Slack Token", "高危", re.compile(r"\bxox[baprs]-[0-9A-Za-z\-]{10,48}\b"), 0, ""),
+    ("Stripe Key", "高危", re.compile(r"\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}\b"), 0, ""),
+    ("私钥文件", "高危", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----"), 0, "硬编码私钥"),
+    ("JWT Token", "高危", re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{6,}\b"), 0, "硬编码JWT"),
+    ("数据库连接串", "高危", re.compile(r"\b(?:mongodb(?:\+srv)?|mysql|mariadb|postgres(?:ql)?|redis|amqp|mssql)://[^\s'\"<>\\]{6,}", re.I), 0, "含凭据的连接串"),
+    ("JDBC连接串", "高危", re.compile(r"\bjdbc:[a-z0-9]+://[^\s'\"<>\\]{6,}", re.I), 0, ""),
+    ("URL内嵌凭证", "高危", re.compile(r"\bhttps?://[^\s:'\"\/@]{1,64}:[^\s:'\"\/@]{1,64}@[^\s'\"<>\/]{3,}", re.I), 0, "URL中明文账号密码"),
+    ("Basic认证头", "高危", re.compile(r"(?i)authorization['\"]?\s*[:=]\s*['\"]basic\s+[A-Za-z0-9+/=]{8,}"), 0, ""),
+    # URL查询串里的密钥，如 .../tile.png?apikey=438a872e71f4499ba8ac860a08cd441c（第三方服务密钥常直接写死在URL里）
+    ("URL参数密钥", "高危", re.compile(r"[?&](?:api[_\-]?key|apikey|access[_\-]?key|accesskey|secret[_\-]?key|app[_\-]?key|appkey|authkey|sign[_\-]?key|token|access[_\-]?token|signature|secret)=(?!%|\$|\{)([A-Za-z0-9_\-\.]{16,64})", re.I), 1, "URL查询串中泄露的密钥"),
+
+    # --- 中危：赋值型密钥/令牌（含中文键名） ---
+    # 说明：压缩后的JS里 "key":"value" 遍地都是，故这些"启发式"规则必须在 _add 里
+    # 通过 _looks_secret_like() 做值校验，否则几乎全是误报。
+    ("疑似密钥/令牌", "中危", re.compile(r"""(?i)["']?(?:api[_\-]?key|apikey|access[_\-]?key|accesskey|secret[_\-]?key|secretkey|client[_\-]?secret|app[_\-]?secret|private[_\-]?key|auth[_\-]?token|access[_\-]?token|refresh[_\-]?token|session[_\-]?key|sign[_\-]?key|encrypt[_\-]?key)["']?\s*[:=]\s*["']([^"'\s]{6,80})["']"""), 1, "疑似硬编码密钥"),
+    ("疑似口令", "中危", re.compile(r"""(?i)["']?(?:password|passwd|pwd|pass[_\-]?word|user[_\-]?pass|db[_\-]?pass|redis[_\-]?pass)["']?\s*[:=]\s*["']([^"'\s]{6,80})["']"""), 1, "疑似硬编码口令"),
+    # 中文键名：分隔符必须是真正的赋值符(= / : / ：)，不能是空格，否则 "accesskey class" 之类会误命中
+    ("中文口令", "中危", re.compile(r"""(?:密码|口令|密钥|秘钥)\s*["']?\s*[:=：]\s*["']?([A-Za-z0-9_\-!@#$%^&*.]{6,80})["']?"""), 1, "中文键名口令"),
+    ("Bearer Token", "中危", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9_\-\.]{16,}"), 0, ""),
+    ("疑似账号", "低危", re.compile(r"""(?i)["']?(?:username|user[_\-]?name|admin[_\-]?user)["']?\s*[:=]\s*["']([^"'\s]{5,64})["']"""), 1, "疑似硬编码账号"),
+]
+
+# 内网/私有资产
+INTERNAL_IP_PAT = re.compile(
+    r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}"
+    r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}"
+    r"|192\.168\.\d{1,3}\.\d{1,3}"
+    r"|127\.0\.0\.1|169\.254\.\d{1,3}\.\d{1,3})\b")
+# 内网主机名：压缩JS里 x.local / this.local 是属性访问，必须严格排除
+#  - 前置不能是 . $ 或单词字符（排除成员访问 a.b.local）
+#  - 首段至少2字符
+#  - .local/.localhost 必须后跟端口或路径（mDNS之外的 this.local() 之类丢掉）
+#  - 首段不能是常见JS标识符（this/self/模块对象名等）
+INTERNAL_HOST_PAT = re.compile(
+    r"(?<![\w.$])([a-z0-9][a-z0-9\-]{1,62})\.(?:internal|intranet|corp|lan|localdomain|local|localhost)"
+    r"(?::\d{1,5}|/[^\s\"'<>]*)?(?![a-z0-9])", re.I)
+INTERNAL_HOST_BAD_LABEL = {
+    "this", "self", "that", "window", "document", "module", "exports", "process",
+    "value", "item", "node", "elem", "el", "target", "source", "data", "result",
+    "options", "opt", "config", "cfg", "props", "state", "context", "event", "evt",
+    "error", "err", "obj", "res", "req", "resp", "response", "request", "args", "arg",
+}
+
+# 明显是占位符/示例/无效值的，过滤掉，降低误报。
+# 必须"整串匹配"：否则 "my" 会误伤 "mysql://..."、"-{3,}" 会误伤 "-----BEGIN..."。
+SECRET_FALSE_POS = re.compile(
+    r"(?i)^(?:your|my|the|some|test|demo|sample|example|placeholder|change_?me|none|null|undefined|nan|true|false|"
+    r"secret|password|passwd|token|apikey|api_?key|accesskey|"
+    r"x{4,}|\*{3,}|\.{3,}|-{3,}|_{3,}|0{6,}|"
+    r"\{\{.*\}\}|\$\{.*\}|<[^>]*>|%[sd]|\\n|请输入|示例|测试|待填)$")
+
+# 通用占位/模板值，或从长base64中冒出来的（跳过）
+# 通用占位/模板值，或从长base64中冒出来的（跳过）。
+# 注意：不跳过"URL内嵌凭证"（https://user:pass@host），那种URL恰恰是敏感信息。
+SKIP_VALUE_PAT = re.compile(r"(?i)^(?:https?|wss?|data|blob):(?!.*@)|^[A-Za-z0-9+/]{120,}={0,2}$")
+
+# 值里含这些字符的，几乎不可能是密钥/口令（多为表达式片段或HTML/JS语法）
+VALUE_BAD_CHARS = re.compile(r"[\s(){}<>\[\],;\"'`|\\]")
+
+# 值本身就是URL/接口路径（如 /api/manage?mtd=ChangePassword），不是密钥/口令。
+# 说明：真实密钥可能含 "/" (base64)，但不会"以 / 开头"或带 "?x=" 查询串。
+URL_PATH_VALUE = re.compile(r"^/|://|\?[a-z_]+=|&[a-z_]+=", re.I)
+
+# 压缩JS里 key:value 的 value 常见为枚举/类型名，这些一律不算密钥
+JS_COMMON_VALUES = {
+    "text", "password", "hidden", "submit", "button", "checkbox", "radio", "file",
+    "number", "date", "tel", "email", "search", "url", "color", "range", "string",
+    "boolean", "object", "array", "function", "undefined", "null", "true", "false",
+    "none", "auto", "default", "primary", "success", "warning", "error", "info",
+    "get", "post", "put", "delete", "patch", "json", "html", "xml", "utf-8",
+    "application/json", "class", "label", "title", "type", "value", "name", "id",
+}
+
+
+def _looks_secret_like(value):
+    """启发式密钥/口令的值校验：过滤掉压缩JS里大量枚举值、表达式片段等噪声。"""
+    v = value.strip()
+    if len(v) < 6 or len(v) > 200:
+        return False
+    if VALUE_BAD_CHARS.search(v):
+        return False
+    if URL_PATH_VALUE.search(v):  # URL/接口路径，如 /api/x?mtd=ChangePassword
+        return False
+    if v.lower() in JS_COMMON_VALUES:
+        return False
+    # 至少包含数字+字母，或长度>=12（足够长才可能是真密钥），避免 "text"、"class" 之类
+    has_digit = any(c.isdigit() for c in v)
+    has_alpha = any(c.isalpha() for c in v)
+    if len(v) < 12 and not (has_digit and has_alpha):
+        return False
+    # 纯单词（无数字、无符号）基本是代码标识符
+    if has_alpha and not has_digit and not any(not c.isalnum() for c in v) and len(v) < 16:
+        return False
+    return True
+
+
+# ================================================================
+# 多特征置信度打分模型
+#   置信分数 = 正则匹配权重 + 熵特征权重 + 字典/模式特征 + 上下文特征
+#   熵维度同时看"理论最大熵(log2(长度))"与"香农熵"：
+#     - 字符分布不均匀(香农熵远低于理论上限) -> 偏人为构造 -> 提升置信
+#     - 字符分布均匀(香农熵接近理论上限)     -> 偏程序自动生成 -> 降低置信
+#   阈值分层：高置信(>=60)直接告警 / 中置信(>=min_confidence)人工复核 / 低置信降噪丢弃
+#   核心约束：熵只用来调节置信度，不能单独作为放行依据；真实密钥也是高熵均匀串，
+#            故"上下文关键词权重"必须高于"熵降噪权重"。
+# ================================================================
+
+# 各规则的正则匹配基础权重（命中即得）
+SECRET_BASE_WEIGHT = {
+    "私钥文件": 75, "数据库连接串": 68, "JDBC连接串": 68, "URL内嵌凭证": 64,
+    "AWS AccessKey ID": 62, "AWS SecretKey": 62, "阿里云 AccessKey": 62,
+    "腾讯云 SecretId": 62, "Google API Key": 62, "GitHub Token": 62,
+    "Slack Token": 62, "Stripe Key": 62, "Google OAuth ID": 58,
+    "JWT Token": 60, "Basic认证头": 52, "URL参数密钥": 60,
+    "Bearer Token": 44,
+    "疑似密钥/令牌": 32, "疑似口令": 34, "中文口令": 34, "疑似账号": 20,
+    "内网IP": 42, "内网主机名": 40,
+}
+
+# 结构化强特征类型：前缀/格式固定，几乎不可能误报，不做熵/模式降噪
+SECRET_STRONG_TYPES = {
+    "私钥文件", "数据库连接串", "JDBC连接串", "URL内嵌凭证", "Basic认证头",
+    "AWS AccessKey ID", "AWS SecretKey", "阿里云 AccessKey", "腾讯云 SecretId",
+    "Google API Key", "GitHub Token", "Slack Token", "Stripe Key", "Google OAuth ID",
+    "JWT Token", "URL参数密钥",
+}
+# 非随机/结构化取值：不做熵/模式调整（IP、主机名、账号本身不是随机串）
+NO_ENTROPY_TYPES = {"内网IP", "内网主机名", "疑似账号"}
+# 启发式类型且取值过短时，噪声概率高，额外降权
+HEURISTIC_SHORT_PENALTY = {"疑似密钥/令牌", "疑似口令", "中文口令"}
+
+# 强上下文：敏感关键词紧跟赋值符（password="xxx" / secret: "xxx"），几乎可确认为密钥配置
+SECRET_CTX_STRONG = re.compile(
+    r"(?i)(?:password|passwd|pwd|secret|token|api[_\-]?key|apikey|access[_\-]?key|"
+    r"private[_\-]?key|client[_\-]?secret|credential|auth[_\-]?key|"
+    r"username|user[_\-]?name|admin[_\-]?user|account|login|"
+    r"密码|口令|密钥|秘钥|账号|账户)\s*[\"']?\s*[:=：]\s*[\"']?\s*$")
+# 弱上下文：附近窗口内出现敏感关键词
+SECRET_CTX_WEAK = re.compile(
+    r"(?i)password|passwd|secret|token|api[_\-]?key|apikey|access[_\-]?key|private[_\-]?key|credential|auth|"
+    r"username|account|login|密码|口令|密钥|秘钥")
+
+# 常见"看似随机实则无害"的模式（哈希/版本/颜色/日期等），命中降噪
+SECRET_SAFE_PATTERNS = [
+    (re.compile(r"^[0-9a-fA-F]{32,64}$"), "纯十六进制哈希/ID", -18),
+    (re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"), "UUID", -14),
+    (re.compile(r"^\d+(?:\.\d+){1,3}$"), "版本号", -25),
+    (re.compile(r"^#[0-9a-fA-F]{3,8}$"), "颜色值", -30),
+    (re.compile(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}"), "日期", -25),
+    (re.compile(r"^[A-Za-z][A-Za-z_\-]*\.(?:js|css|png|jpe?g|gif|svg|woff2?|ttf|ico|map)$", re.I), "静态资源名", -30),
+]
+# 常见词：纯单词且命中这些时降噪
+SECRET_STOPWORDS = {
+    "localhost", "example", "default", "enabled", "disabled", "success", "failure",
+    "running", "pending", "unknown", "version", "release", "preview", "staging",
+    "production", "development", "testing", "internal", "external", "public", "private",
+    "mobile", "desktop", "server", "client", "worker", "master", "branch", "admin",
+}
+
+
+def _shannon_entropy(s):
+    """香农熵：每个字符的平均信息量(bit/字符)，反映字符分布的均匀程度。"""
+    if not s:
+        return 0.0
+    counts = {}
+    for c in s:
+        counts[c] = counts.get(c, 0) + 1
+    n = len(s)
+    return -sum((cnt / n) * math.log2(cnt / n) for cnt in counts.values())
+
+
+def _max_entropy(s):
+    """理论最大熵：各字符互不相同(均匀分布)时的熵 = log2(长度)。"""
+    n = len(s)
+    return math.log2(n) if n > 1 else 0.0
+
+
+def _char_class_count(s):
+    """字符类别数：小写/大写/数字/符号。"""
+    c = 0
+    if re.search(r"[a-z]", s): c += 1
+    if re.search(r"[A-Z]", s): c += 1
+    if re.search(r"[0-9]", s): c += 1
+    if re.search(r"[^A-Za-z0-9]", s): c += 1
+    return c
+
+
+def _entropy_adjust(value):
+    """熵特征权重：分布不均匀(人为构造)提升置信；均匀高熵(程序生成)轻度降噪。"""
+    mx = _max_entropy(value)
+    if mx <= 0:
+        return 0, ""
+    ratio = _shannon_entropy(value) / mx
+    if ratio >= 0.92 and len(value) >= 12:
+        return -10, "均匀高熵串(疑似自动生成)"
+    if ratio >= 0.80 and len(value) >= 16:
+        return -5, "较高熵"
+    if ratio <= 0.65:
+        return 6, "分布不均(疑似人为构造)"
+    return 0, ""
+
+
+def _pattern_adjust(value):
+    """字典/模式特征权重：命中已知无害模式或停用词则降噪。"""
+    adj = 0
+    notes = []
+    for pat, tag, pen in SECRET_SAFE_PATTERNS:
+        if pat.match(value):
+            adj += pen
+            notes.append(tag)
+            break
+    if value.lower() in SECRET_STOPWORDS:
+        adj -= 12
+        notes.append("常见词")
+    if value.isalpha() and value.islower() and len(value) < 20:
+        adj -= 6
+        notes.append("纯小写单词")
+    return adj, notes
+
+
+def score_secret(stype, sev, value, ctx_before="", ctx_win=""):
+    """多特征置信度打分(0-100)。返回 (分数, 说明)。
+    熵只调节置信度，不单独放行；上下文关键词权重高于熵降噪权重。
+    """
+    base = SECRET_BASE_WEIGHT.get(stype, 30)
+    total = base
+    notes = ["规则+%d" % base]
+
+    strong = stype in SECRET_STRONG_TYPES
+    adjust = (not strong) and (stype not in NO_ENTROPY_TYPES)
+
+    if adjust:
+        e_adj, e_note = _entropy_adjust(value)
+        total += e_adj
+        if e_adj:
+            notes.append("熵%+d(%s)" % (e_adj, e_note))
+        if stype in HEURISTIC_SHORT_PENALTY and len(value) < 10:
+            total -= 10
+            notes.append("过短-10")
+        p_adj, p_notes = _pattern_adjust(value)
+        total += p_adj
+        if p_adj:
+            notes.append("模式%+d(%s)" % (p_adj, "/".join(p_notes)))
+
+    # 上下文权重（高于熵降噪权重，保证真实密钥不被熵误杀）
+    if ctx_before and SECRET_CTX_STRONG.search(ctx_before):
+        total += 30
+        notes.append("强上下文+30")
+    elif ctx_win and SECRET_CTX_WEAK.search(ctx_win):
+        total += 10
+        notes.append("弱上下文+10")
+
+    return max(0, min(100, total)), "; ".join(notes)
+
+
+def detect_secrets(code, js_name, max_items=200, min_confidence=40):
+    """从一份JS源码中提取敏感信息。返回 [{type,severity,value,context,js,confidence,score,score_note}]。
+    采用多特征置信度打分：正则权重+熵特征+模式特征+上下文特征；低于 min_confidence 直接降噪。
+    """
+    findings = []
+    seen = set()          # (type,value) 去重
+    seen_vals = {}        # value -> 已收录findings下标，用于"同值不同规则"只保留最高危
+    SEV_RANK = {"高危": 0, "中危": 1, "低危": 2}
+    # 这些是"启发式"类型，压缩JS里 key:value 遍地都是，必须做值校验(_looks_secret_like)
+    HEURISTIC = {"疑似密钥/令牌", "疑似口令", "中文口令", "疑似账号"}
+
+    def _add(stype, sev, value, pos, context_len=36):
+        value = value.strip()
+        if not value:
+            return
+        if SECRET_FALSE_POS.match(value) or SKIP_VALUE_PAT.match(value):
+            return
+        if len(value) > 200:
+            return
+        if stype in HEURISTIC and not _looks_secret_like(value):
+            return
+        k = (stype, value)
+        if k in seen:
+            return
+        seen.add(k)
+        s = max(0, pos - context_len)
+        win_s = max(0, pos - 24)          # 上下文窗口(用于弱关键词)：命中位置前24字符
+        ctx = code[s:pos + len(value) + context_len].replace("\n", " ").strip()
+        ctx_before = code[win_s:pos].replace("\n", " ")
+        score, note = score_secret(stype, sev, value, ctx_before, ctx)
+        # 阈值分层：高置信直接告警；中置信人工复核；低置信直接降噪（抑制误报）
+        if score < min_confidence:
+            return
+        confidence = "高" if score >= 60 else "中"
+        rec = {"type": stype, "severity": sev, "value": value, "context": ctx,
+               "js": js_name, "confidence": confidence, "score": score, "score_note": note}
+        # 同一个值命中多条规则时（如AWS SecretKey同时命中"疑似密钥"），只保留级别更高的一条
+        idx = seen_vals.get(value)
+        if idx is not None:
+            if SEV_RANK.get(sev, 9) < SEV_RANK.get(findings[idx]["severity"], 9):
+                findings[idx] = rec
+            return
+        seen_vals[value] = len(findings)
+        findings.append(rec)
+
+    for stype, sev, pat, grp, _desc in SECRET_RULES:
+        for m in pat.finditer(code):
+            try:
+                val = m.group(grp) if grp else m.group(0)
+            except IndexError:
+                val = m.group(0)
+            _add(stype, sev, val, m.start(grp) if grp else m.start(0))
+            if len(findings) >= max_items:
+                break
+        if len(findings) >= max_items:
+            break
+
+    # 内网IP / 内网主机名
+    if len(findings) < max_items:
+        for m in INTERNAL_IP_PAT.finditer(code):
+            _add("内网IP", "低危", m.group(0), m.start(0))
+            if len(findings) >= max_items:
+                break
+    if len(findings) < max_items:
+        for m in INTERNAL_HOST_PAT.finditer(code):
+            label = (m.group(1) or "").lower()
+            if label in INTERNAL_HOST_BAD_LABEL:  # 排除 this.local / i.local 这类JS属性访问
+                continue
+            _add("内网主机名", "低危", m.group(0), m.start(0))
+            if len(findings) >= max_items:
+                break
+
+    # 排序：先按级别(高>中>低)，同级按置信分数降序
+    order = {"高危": 0, "中危": 1, "低危": 2}
+    findings.sort(key=lambda f: (order.get(f["severity"], 9), -f.get("score", 0)))
+    return findings[:max_items]
 
 # 响应中出现这些关键词，说明接口已正确拒绝访问，不应被判定为未授权
 UNAUTH_FAIL_MARKERS = re.compile(
@@ -212,6 +562,37 @@ PROTO_REL = re.compile(r"^//[A-Za-z0-9\-]+(\.[A-Za-z0-9\-]+)+(:\d+)?/[^\s]*$")
 ABS_PATH = re.compile(r"^/[A-Za-z0-9_\-.~%!$&'()*+,;=:@/{}\[\]?#]*$")
 REL_API = re.compile(r"^(\./)?(api|rest|ajax|service|services|gateway|v\d+|openapi|graphql|rpc)/[A-Za-z0-9_\-./{}:?=&%]*$", re.I)
 NOISE_HOST = re.compile(r"^https?://(www\.w3\.org|schemas\.|xmlns|localhost:\d+/?$)", re.I)
+# XML 命名空间 / 文档 schema 的 URI（如 http://purl.org/dc/elements/1.1/），是文档格式规范地址而非接口
+NAMESPACE_URI = re.compile(
+    r"^https?://[^/]*\b("
+    r"purl\.org|purl\.oclc\.org|openoffice\.org|openxmlformats\.org|"
+    r"schemas\.openxmlformats|schemas\.microsoft|xmlns\.|relaxng\.org|docbook\.org|"
+    r"iso\.org|ietf\.org|unicode\.org"
+    r")\b", re.I)
+# schema 路径特征：含 ooxml/officeDocument/relationships 或 /<年份>/office 等
+NAMESPACE_PATH = re.compile(
+    r"^https?://[^/]+/(?:[a-z0-9.\-]+/)*(?:dc/(?:elements|terms|dcmitype)|ooxml|"
+    r"officeDocument|drawingml|spreadsheetml|wordprocessingml|presentationml|mathml|"
+    r"xml-events|\d{4}/(?:office|writer|calc|report|table|draw))\b", re.I)
+# 第三方媒体/社交/统计/文档等域名，通常不是目标系统的业务接口，避免误报
+THIRD_PARTY_HOST = re.compile(
+    r"^https?://[^/]*\b("
+    r"youtube\.com|youtu\.be|vimeo\.com|dailymotion\.com|bilibili\.com|youku\.com|iqiyi\.com|"
+    r"wallstreetcn\.com|jin10\.com|"
+    r"facebook\.com|twitter\.com|x\.com|instagram\.com|linkedin\.com|tiktok\.com|"
+    r"google\.com|googleapis\.com|gstatic\.com|doubleclick\.net|google-analytics\.com|"
+    r"googletagmanager\.com|facebook\.net|g\.co|"
+    r"apple\.com|microsoft\.com|mozilla\.org|github\.com|githubusercontent\.com|"
+    r"sentry\.io|sentry-cdn\.com|segment\.com|segment\.io|mixpanel\.com|amplitude\.com|"
+    r"paypal\.com|stripe\.com|alipay\.com|weixin\.qq\.com|"
+    r"w3\.org|json-schema\.org|schema\.org|sheetjs\.com|unpkg\.com|jsdelivr\.net|"
+    r"npmjs\.com|angular\.io|vuejs\.org|reactjs\.org|jquery\.com|bootcss\.com"
+    r")\b", re.I)
+# 上传/静态资源目录（如 /rest/upload/uploads/、/uploads/2024/），是文件目录而非业务接口。
+# 仅匹配"上传"族目录段且其后必须接 "/"（真目录形态）：
+#   /uploads/、/uploadfiles/、/uploaded/  -> 过滤
+#   /api/upload、/api/uploads（无尾斜杠）-> 保留（动作/列表型业务端点）
+UPLOAD_DIR = re.compile(r"/(?:uploads|uploadfiles|uploaded)/", re.I)
 
 
 def is_api_candidate(s):
@@ -219,7 +600,7 @@ def is_api_candidate(s):
     s = s.strip()
     if len(s) < 2 or len(s) > 300:
         return False
-    if re.search(r"[\s<>\\^|`\"]|\$\{|\{\{", s) or "*" in s:
+    if re.search(r"[\s<>\\^|`\"]|\$\{|\{\{|\$\d", s) or "*" in s:
         return False
     if s.startswith("//") and not PROTO_REL.match(s):
         return False
@@ -228,8 +609,24 @@ def is_api_candidate(s):
     path_part = s.split("?")[0].split("#")[0]
     if STATIC_EXT.search(path_part):
         return False
+    if UPLOAD_DIR.search(path_part):  # 上传/资源目录，非业务接口
+        return False
     if ABS_URL.match(s):
-        return not NOISE_HOST.match(s) and bool(urlparse(s).netloc)
+        if NOISE_HOST.match(s) or THIRD_PARTY_HOST.match(s):
+            return False
+        if NAMESPACE_URI.match(s) or NAMESPACE_PATH.match(s):  # XML命名空间/schema URI，非接口
+            return False
+        host = urlparse(s).netloc.split(":")[0]
+        # 丢弃不合法/不完整的host（如 "www."、"www"、无点单段主机名）
+        if not host or "." not in host or host.endswith(".") or re.search(r"\.\.|^\.", host):
+            return False
+        # IPv4 地址视为合法主机
+        if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", host):
+            return True
+        # 顶级域至少2个字母
+        if not re.search(r"\.[A-Za-z]{2,}$", host):
+            return False
+        return True
     if PROTO_REL.match(s):
         return True
     if ABS_PATH.match(s):
@@ -237,9 +634,11 @@ def is_api_candidate(s):
     return bool(REL_API.match(s))
 
 
-def normalize_api(s, page_url, base_urls=None):
+def normalize_api(s, page_url, base_urls=None, trusted_urls=None):
     """将相对路径/完整URL统一为绝对URL。
-    base_urls: 从JS中检测到的接口基地址列表，用于替换相对路径的域名。
+    base_urls:    从JS中检测到的接口基地址（含启发式猜测）。
+    trusted_urls: 来自显式配置键名/环境变量的高可信 baseURL，评分时加成。
+    选择策略：优先"与页面域名不同"的后端域名；页面自身域名仅作兜底。
     """
     s = s.strip()
     if s.startswith("//"):
@@ -247,27 +646,91 @@ def normalize_api(s, page_url, base_urls=None):
     if re.match(r"^https?://", s, re.I):
         return s
 
-    # 优先使用检测到的 baseURL 拼接相对路径
-    if base_urls and not s.startswith("//"):
-        # 选择最具体的匹配（最长前缀优先）
-        for base in sorted(base_urls, key=len, reverse=True):
-            if base.startswith("http"):
-                # 完整URL形式的baseURL
-                if s.startswith("/"):
-                    return base.rstrip("/") + s
-                else:
-                    return base.rstrip("/") + "/" + s
-            elif base.startswith("/"):
-                # 路径形式的baseURL，如 /api
-                if s.startswith("/"):
-                    return base.rstrip("/") + s
-                else:
-                    return base.rstrip("/") + "/" + s
+    # 页面协议，用于把协议相对 base（//host）补全为绝对URL
+    page_scheme = urlparse(page_url).scheme or "https"
+
+    # 解析候选 base：拆成 (origin, path_prefix)。path-only 形式的 base 记为 origin=None
+    entries = []          # [(origin_or_None, prefix)]
+    for base in list(base_urls or []) + [u for u in (trusted_urls or []) if u not in (base_urls or [])]:
+        b = base.strip()
+        if b.startswith("//"):                       # 协议相对：//host[/path] -> scheme://host[/path]
+            b = page_scheme + ":" + b
+        m = re.match(r"^(https?://[^/]+)(/.*)?$", b, re.I)
+        if m:
+            entries.append((m.group(1), (m.group(2) or "").rstrip("/")))
+        elif b.startswith("/"):
+            entries.append((None, b.rstrip("/")))
+
+    origins = []
+    for o, _ in entries:
+        if o and o not in origins:
+            origins.append(o)
+
+    if origins:
+        page_host = urlparse(page_url).netloc.lower().split(":")[0]
+        page_root = _registrable(page_host)
+        trusted_origins = set()
+        for u in (trusted_urls or []):
+            t = u.strip()
+            if t.startswith("//"):
+                t = page_scheme + ":" + t
+            m = re.match(r"^https?://[^/]+", t, re.I)
+            if m:
+                trusted_origins.add(m.group(0))
+
+        def _score(origin):
+            host = urlparse(origin).netloc.lower().split(":")[0]
+            # 页面自身域名：严重降权，只要有别的候选就不该选它
+            if host == page_host:
+                return -1000
+            score = 0
+            if origin in trusted_origins:
+                score += 200
+            # 静态资源/CDN域名：几乎不可能是API基地址
+            if re.search(r"(^|\.)(cdn|static|assets?|img|image|images|oss|cos|s3|unpkg|jsdelivr|bootcdn|alicdn|qiniu|cloudfront)\b", host, re.I):
+                score -= 100
+            # 同主域名（如 a.comsaw.com -> msadminapi.comsaw.com）：最可能是真实后端
+            if page_root and _registrable(host) == page_root:
+                score += 60
+            else:
+                score += 20
+            # host 中含 api/admin/service 等关键字 -> 更像API域名
+            if re.search(r"(api|admin|service|backend|gateway|server)", host, re.I):
+                score += 30
+            return score
+
+        origin = sorted(origins, key=lambda o: (_score(o), -len(urlparse(o).netloc)), reverse=True)[0]
+
+        # 路径前缀：优先取同一origin下最长的前缀；否则用 path-only 形式的base前缀
+        prefixes = [p for o, p in entries if o == origin and p]
+        if not prefixes:
+            prefixes = [p for o, p in entries if o is None and p]
+        prefix = max(prefixes, key=len) if prefixes else ""
+
+        path = s if s.startswith("/") else "/" + s
+        # 避免重复前缀：base ".../api" + path "/api/x" 不应拼成 ".../api/api/x"
+        if prefix and (path == prefix or path.startswith(prefix + "/")):
+            prefix = ""
+        return origin + prefix + path
 
     p = urlparse(page_url)
     if s.startswith("/"):
         return "%s://%s%s" % (p.scheme, p.netloc, s)
     return urljoin(page_url, s)
+
+
+def _registrable(host):
+    """粗略提取可注册域名（末两段），并对常见多段后缀（.com.cn/.co.uk 等）做处理。"""
+    if not host:
+        return ""
+    parts = host.split(".")
+    if len(parts) <= 2:
+        return host
+    two = ".".join(parts[-2:])
+    if two in ("com.cn", "net.cn", "org.cn", "gov.cn", "co.uk", "org.uk", "ac.uk",
+               "com.hk", "com.tw", "com.au", "co.jp", "co.kr"):
+        return ".".join(parts[-3:])
+    return two
 
 
 # ---------------------------------------------------------------- chunk/异步模块URL推导
@@ -342,27 +805,44 @@ def process_js(name, code, js_url, page_url, cfg):
     apis = []
     new_js = []
     base_urls = []
+    trusted_base_urls = []
+    route_paths = []
+    methods = {}
+    secrets = []
     if res.get("ok"):
         methods = res.get("api_methods") or {}
         bodies = res.get("api_bodies") or {}  # 新增: 请求体信息
         # 收集检测到的 baseURL
         base_urls = res.get("base_urls") or []
+        trusted_base_urls = res.get("trusted_base_urls") or []
         if base_urls:
             log("  [~] 检测到 baseURL: %s" % ", ".join(base_urls[:3]))
+        if trusted_base_urls:
+            log("  [~] 可信 baseURL: %s" % ", ".join(trusted_base_urls[:3]))
         # 已被结构化识别为模块路径的字符串(baseUrl/paths/AMD依赖/动态import)不再当作API；
         # 但若同时出现在fetch/axios等调用里则保留
         module_strs = set(res.get("dynamic_imports") or []) | set(res.get("amd_deps") or [])
         module_strs |= set((res.get("amd_paths") or {}).values())
         if res.get("amd_base_url"):
             module_strs.add(res["amd_base_url"])
+        added = set()
         for src_name, key in (("ast", "ast_strings"), ("regex_backup", "regex_strings")):
             for s in res.get(key, []):
                 if s in module_strs and s not in methods:
                     continue
                 if is_api_candidate(s):
                     # 返回原始路径，后续用全局 baseURL 解析
+                    added.add(s)
                     body_info = bodies.get(s)  # 获取该URL的body信息
                     apis.append((s, src_name, methods.get(s, "UNKNOWN"), body_info))
+        # 补充"仅由静态求值（字符串拼接/.concat）得到"的URL：它们不是字面量，不在 ast_strings 中，
+        # 只存在于 api_methods（如 n="/api/".concat("admin","/"); get("".concat(n,"balance"))）
+        for s, method in methods.items():
+            if s in added:
+                continue
+            if is_api_candidate(s):
+                apis.append((s, "ast", method, bodies.get(s)))
+        route_paths = list(res.get("route_paths") or [])
         new_js = chunk_urls_from_result(res, js_url, page_url, bundle)
     else:
         # node整体失败时，Python侧直接用正则兜底
@@ -371,7 +851,13 @@ def process_js(name, code, js_url, page_url, cfg):
                 apis.append((m.group(1), "regex_backup", "UNKNOWN", None))
         for m in re.finditer(r"[\"']([^\"'\s]{2,200}\.m?js)[\"']", code):
             new_js.append(urljoin(js_url, m.group(1)))
-    return {"bundle": bundle, "apis": apis, "new_js": new_js, "base_urls": base_urls}
+    # 敏感信息检测：无论AST是否成功都在源码上跑（正则匹配，不依赖AST）
+    if cfg.get("enable_secret_scan", True):
+        secrets = detect_secrets(code, name, int(cfg.get("secret_max_per_js", 200)),
+                                 int(cfg.get("secret_min_confidence", 40)))
+    return {"bundle": bundle, "apis": apis, "new_js": new_js, "base_urls": base_urls,
+            "trusted_base_urls": trusted_base_urls, "route_paths": route_paths,
+            "method_urls": list(methods.keys()), "secrets": secrets}
 
 
 # ---------------------------------------------------------------- 静态扫描
@@ -403,7 +889,11 @@ def static_scan(page_url, cfg, stats):
 
     # 第一遍：收集所有 baseURL 和原始 API 路径
     all_base_urls = set()
-    raw_apis = []  # [(raw_path, source, method, from_js, bundle)]
+    all_trusted_base_urls = set()
+    all_route_paths = set()   # 前端路由路径(全局收集，跨文件判定)
+    all_method_urls = set()   # 出现在HTTP调用中的URL(全局收集，路由过滤时豁免)
+    raw_apis = []  # [(raw_path, source, method, body_info, from_js, bundle)]
+    all_secrets = []  # [(type, severity, value, context, from_js, confidence, score, score_note)]
 
     def handle(item):
         name, url, code = item
@@ -451,9 +941,19 @@ def static_scan(page_url, cfg, stats):
             # 收集 baseURL
             for bu in r.get("base_urls", []):
                 all_base_urls.add(bu)
+            for bu in r.get("trusted_base_urls", []):
+                all_trusted_base_urls.add(bu)
+            all_route_paths.update(r.get("route_paths", []))
+            all_method_urls.update(r.get("method_urls", []))
             # 收集原始 API 路径
             for raw_path, src, method, body_info in r["apis"]:
                 raw_apis.append((raw_path, src, method, body_info, name, r["bundle"]))
+            # 收集敏感信息（含置信度字段）
+            for sec in r.get("secrets", []):
+                all_secrets.append((sec["type"], sec["severity"], sec["value"],
+                                    sec.get("context", ""), name,
+                                    sec.get("confidence", "中"), sec.get("score", 0),
+                                    sec.get("score_note", "")))
             if depth < int(cfg["max_chunk_depth"]):
                 for u in r["new_js"]:
                     u = u.split("#")[0]
@@ -469,18 +969,54 @@ def static_scan(page_url, cfg, stats):
     stats["bundles"] = ",".join(sorted(bundles))
 
     # 第二遍：用全局 baseURL 解析所有 API 路径
-    log("  [*] 收集到的 all_base_urls: %s" % list(all_base_urls))
     global_base_urls = sorted(all_base_urls, key=len, reverse=True)
+    global_trusted = sorted(all_trusted_base_urls, key=len, reverse=True)
+    if global_trusted:
+        log("  [*] 可信 baseURL(显式配置): %s" % ", ".join(global_trusted[:5]))
     if global_base_urls:
-        log("  [*] 全局 baseURL: %s" % ", ".join(global_base_urls[:5]))
+        log("  [*] 全部候选 baseURL: %s" % ", ".join(global_base_urls[:8]))
     else:
         log("  [!] 未检测到任何 baseURL，使用页面 URL 作为基础")
 
+    # 全局过滤前端路由路径：仅当该路径从未出现在任何HTTP调用中(method_urls)时才剔除，
+    # 避免误删与路由同名的真实接口。route_paths 来自各JS的 Vue Router path/redirect 定义。
+    if all_route_paths:
+        before = len(raw_apis)
+        raw_apis = [a for a in raw_apis
+                    if a[0] not in all_route_paths or a[0] in all_method_urls]
+        removed = before - len(raw_apis)
+        if removed:
+            log("  [~] 过滤前端路由路径: %d 条" % removed)
+
     for raw_path, src, method, body_info, from_js, bundle in raw_apis:
-        resolved_url = normalize_api(raw_path, page_url, global_base_urls)
+        resolved_url = normalize_api(raw_path, page_url, global_base_urls, global_trusted)
         results.append((method, resolved_url, src, from_js, bundle, body_info))
 
+    # 输出域名归属统计，便于确认是否用了真实API域名
+    if results:
+        by_host = {}
+        for r in results:
+            h = urlparse(r[1]).netloc.lower()
+            by_host[h] = by_host.get(h, 0) + 1
+        log("  [+] 接口域名分布: %s" % ", ".join("%s(%d)" % (h, c) for h, c in
+                                              sorted(by_host.items(), key=lambda x: -x[1])[:5]))
+
     log("  [+] 静态扫描完成: 处理JS %d, 提取接口 %d" % (js_count[0], len(results)))
+    # 敏感信息：跨JS去重(同 类型+值 只留一条)，写入 stats 供上层输出
+    dedup = {}
+    for rec in all_secrets:
+        key = (rec[0], rec[2])  # (type, value)
+        prev = dedup.get(key)
+        if prev is None or rec[6] > prev[6]:  # 跨JS去重时保留置信分数更高的一条
+            dedup[key] = rec
+    stats["_secrets"] = list(dedup.values())
+    if stats["_secrets"]:
+        by_sev = {}
+        for rec in stats["_secrets"]:
+            by_sev[rec[1]] = by_sev.get(rec[1], 0) + 1
+        log("  [+] 敏感信息: %d 条 (%s)" % (
+            len(stats["_secrets"]),
+            ", ".join("%s=%d" % (k, v) for k, v in sorted(by_sev.items()))))
     return results
 
 
@@ -507,7 +1043,8 @@ def dynamic_scan(page_url, cfg):
 # ---------------------------------------------------------------- 单目标流程
 def scan_target(url, cfg):
     stats = {"target": url, "bundles": "", "external_js": 0, "inline_js": 0, "chunk_js": 0,
-             "static_count": 0, "dynamic_count": 0, "dynamic_used": "no", "error": ""}
+             "static_count": 0, "dynamic_count": 0, "dynamic_used": "no", "error": "",
+             "_secrets": []}
     rows = []
     log("[*] 扫描 %s" % url)
     try:
@@ -796,7 +1333,7 @@ def materialize_api_url(url):
     def brace_sub(m):
         val = _mock_value(m.group(1))
         notes.append("%s→%s" % (m.group(0), val))
-        return val
+        return str(val)
 
     def percent_sub(m):
         notes.append("%s→1" % m.group(0))
@@ -805,7 +1342,7 @@ def materialize_api_url(url):
     def colon_sub(m):
         val = _mock_value(m.group(1))
         notes.append("%s→%s" % (m.group(0), val))
-        return val
+        return str(val)
 
     new = PLACEHOLDER_BRACE.sub(brace_sub, url)
     new = PLACEHOLDER_PERCENT.sub(percent_sub, new)
@@ -818,11 +1355,14 @@ def generate_curl_command(url, method, body_info=None):
     生成可直接执行的curl命令字符串
     """
     method = method.upper() if method else "GET"
+    # 未知方法按 GET 处理（curl 默认即 GET，无需 -X）
+    if method in ("UNKNOWN", "", "NONE"):
+        method = "GET"
     probe_url, _ = materialize_api_url(url)
 
     parts = ["curl"]
 
-    # 方法
+    # 方法：GET 时省略 -X（curl 默认 GET）
     if method != "GET":
         parts.append("-X %s" % method)
 
@@ -842,6 +1382,38 @@ def generate_curl_command(url, method, body_info=None):
             parts.append('-H "Content-Type: application/json"')
 
     return " ".join(parts)
+
+
+def build_burp_request(url, method, body=None, extra_headers=None, user_agent=None, host_override=None):
+    """构建可直接粘贴到 Burp Repeater 的原始 HTTP 请求报文（Host/Content-Length 自动补全）。"""
+    p = urlparse(url)
+    method = (method or "GET").upper()
+    if method in ("UNKNOWN", "", "NONE"):
+        method = "GET"
+    host = host_override or p.netloc
+    path = p.path or "/"
+    if p.query:
+        path += "?" + p.query
+
+    headers = {"Host": host}
+    headers["User-Agent"] = user_agent or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    headers["Accept"] = "*/*"
+    headers["Connection"] = "close"
+
+    body_text = ""
+    if method in ("POST", "PUT", "PATCH"):
+        if body:
+            body_text = json.dumps(body, ensure_ascii=False)
+        else:
+            body_text = "{}"
+        headers["Content-Type"] = "application/json"
+        headers["Content-Length"] = str(len(body_text.encode("utf-8")))
+    if extra_headers:
+        headers.update(extra_headers)
+
+    head = "%s %s HTTP/1.1" % (method, path)
+    lines = [head] + ["%s: %s" % (k, v) for k, v in headers.items()]
+    return "\n".join(lines) + "\n\n" + body_text
 
 
 def infer_body_from_path(path):
@@ -936,11 +1508,16 @@ def _fill_dynamic_value(node, key_name=""):
                 result[k] = _mock_value(k)
             elif isinstance(v, (dict, list)):
                 result[k] = _fill_dynamic_value(v, k)
+            elif v == "" or v is None:
+                # AST中提取到的空字符串/空值：用mock值填充，避免生成无意义的空body
+                result[k] = _mock_value(k)
             else:
                 result[k] = v
         return result
     elif isinstance(node, list):
-        return [_fill_dynamic_value(item, key_name) for item in node]
+        filled = [_fill_dynamic_value(item, key_name) for item in node]
+        # 空数组填充为占位元素，便于后端进入业务分支
+        return filled if filled else [1]
     elif node == "<dynamic>":
         return _mock_value(key_name)
     return node
@@ -1177,9 +1754,10 @@ def unauth_scan(target_url, api_rows, cfg):
 
     def probe_one(item):
         (api_url, _method_key), (method, orig_method, body_info) = item
-        method_note = ("(原UNKNOWN,用%s测试)" % method if orig_method == "UNKNOWN" else "")
+        # 原方法未知时的说明，放到"判断依据"而非方法字段，保持方法列/标题简洁
+        method_note = ("（原始方法未知，按%s探测）" % method if orig_method == "UNKNOWN" else "")
         probe_url, mock_note = materialize_api_url(api_url)
-        note = ("（占位符模拟: %s）" % mock_note) if mock_note else ""
+        note = (("（占位符模拟: %s）" % mock_note) if mock_note else "") + method_note
         # POST/PUT/PATCH 请求使用智能 body，避免 400 误判
         default_body = generate_mock_body(api_url, method, body_info) if method.upper() in ("POST", "PUT", "PATCH") else None
         try:
@@ -1190,14 +1768,14 @@ def unauth_scan(target_url, api_rows, cfg):
                 redir_url = ret_redir[2]
                 if _is_login_redirect(redir_url, target_url):
                     with lock:
-                        result_rows.append([target_url, method + method_note, api_url,
+                        result_rows.append([target_url, method, api_url,
                                             ret_redir[0], "正常", "重定向至登录页（已拦截）" + note, ""])
                     return
             # --- 步骤2: 跟随重定向后，取最终响应做判断 ---
             ret_no = _http_probe(probe_url, method, no_auth_hdrs, cfg, allow_redirects=True, data=default_body)
             if ret_no is None:
                 with lock:
-                    result_rows.append([target_url, method + method_note, api_url,
+                    result_rows.append([target_url, method, api_url,
                                         "N/A", "正常", "请求失败/超时" + note, ""])
                 return
             status_no, body_no, final_url_no = ret_no
@@ -1205,7 +1783,7 @@ def unauth_scan(target_url, api_rows, cfg):
             if (final_url_no and final_url_no.rstrip("/") != probe_url.rstrip("/")
                     and _is_login_redirect(final_url_no, target_url)):
                 with lock:
-                    result_rows.append([target_url, method + method_note, api_url,
+                    result_rows.append([target_url, method, api_url,
                                         status_no, "正常", "跟随重定向至登录页（已拦截）" + note, ""])
                 return
             risk, reason = _judge_unauth(status_no, body_no, final_url_no, target_url, cfg)
@@ -1240,15 +1818,32 @@ def unauth_scan(target_url, api_rows, cfg):
                 log("  [?]  待复核: [%s] %s | %s" % (method, probe_url, reason))
 
             with lock:
-                result_rows.append([target_url, method + method_note, api_url, status_no,
+                result_rows.append([target_url, method, api_url, status_no,
                                      risk, reason, contrast])
         except Exception as e:
             with lock:
-                result_rows.append([target_url, method + method_note, api_url,
+                result_rows.append([target_url, method, api_url,
                                      "ERR", "正常", "探测异常: %s" % str(e)[:100] + note, ""])
 
     with ThreadPoolExecutor(max_workers=max(1, int(cfg["concurrency"]))) as ex:
         list(ex.map(probe_one, seen_urls.items()))
+
+    # 复核用的复现curl + Burp原始报文：按 (url, 实际测试方法) 找回 body_info
+    body_map = {}
+    for (api_url, _mkey), (m, _orig, bi) in seen_urls.items():
+        body_map[(api_url, m)] = bi
+    for r in result_rows:
+        real_method = r[1].split("(")[0].strip()
+        bi = body_map.get((r[2], real_method))
+        cmd = generate_curl_command(r[2], real_method, bi)
+        if cmd.startswith("curl ") and " -k " not in cmd[:12]:
+            cmd = "curl -k " + cmd[len("curl "):]
+        r.append(cmd)
+        # 追加 Burp 可直接粘贴的原始请求报文（第9列，仅用于MD报告，写CSV时截断）
+        probe_url, _ = materialize_api_url(r[2])
+        body = generate_mock_body(r[2], real_method, bi) if real_method in ("POST", "PUT", "PATCH") else None
+        r.append(build_burp_request(probe_url, real_method, body=body,
+                                    user_agent=cfg["user_agent"]))
 
     high = sum(1 for r in result_rows if r[4] == "高风险")
     review = sum(1 for r in result_rows if r[4] == "待复核")
@@ -1263,6 +1858,120 @@ def write_csv(path, header, rows):
         w = csv.writer(f)
         w.writerow(header)
         w.writerows(rows)
+
+
+def _md_fence(text, lang=""):
+    """用足够长的反引号包裹，避免内容里含 ``` 时截断代码块。"""
+    fence = "```"
+    while fence in text:
+        fence += "`"
+    return "%s%s\n%s\n%s" % (fence, lang, text, fence)
+
+
+def write_markdown_report(path, target, unauth_rows, secret_rows, user_agent=None, generated_at=None):
+    """生成 Markdown 报告：未授权访问 + 敏感信息泄露，每条含 Burp 可粘贴的完整原始报文。"""
+    unauth_rows = unauth_rows or []
+    secret_rows = secret_rows or []   # [(sev, typ, val, from_js, ctx, confidence, score, note)]
+    high = [r for r in unauth_rows if r[4] == "高风险"]
+    review = [r for r in unauth_rows if r[4] == "待复核"]
+    sev_order = {"高危": 0, "中危": 1, "低危": 2}
+    secret_sorted = sorted(secret_rows, key=lambda r: (sev_order.get(r[0], 9), -(r[6] if len(r) > 6 else 0)))
+
+    out = []
+    out.append("# HedyScan 安全扫描报告")
+    out.append("")
+    out.append("- **目标**: %s" % target)
+    out.append("- **生成时间**: %s" % (generated_at or ""))
+    out.append("- **未授权访问**: 共 %d 条（高风险 %d，待复核 %d）"
+               % (len(unauth_rows), len(high), len(review)))
+    out.append("- **敏感信息泄露**: 共 %d 条（高危 %d，中危 %d，低危 %d）"
+               % (len(secret_sorted),
+                  sum(1 for r in secret_sorted if r[0] == "高危"),
+                  sum(1 for r in secret_sorted if r[0] == "中危"),
+                  sum(1 for r in secret_sorted if r[0] == "低危")))
+    out.append("")
+    out.append("> 报告内所有原始 HTTP 报文可直接复制粘贴到 Burp Suite Repeater 使用。"
+               "敏感信息由「正则权重 + 熵特征 + 模式特征 + 上下文特征」多特征置信度打分，"
+               "经阈值分层降噪后保留。")
+    out.append("")
+
+    # ---------------- 一、未授权访问 ----------------
+    out.append("## 一、未授权访问")
+    out.append("")
+    if not unauth_rows:
+        out.append("本次未检出未授权访问接口。")
+        out.append("")
+    else:
+        # 只列高风险与待复核；"正常/已拦截"不写入MD报告，避免冗长
+        risk_rows = [r for r in unauth_rows if r[4] in ("高风险", "待复核")]
+        if not risk_rows:
+            out.append("本次未检出高风险或待复核的未授权接口（其余接口均已正确拦截）。")
+            out.append("")
+        for i, r in enumerate(risk_rows, 1):
+            _t, method, api_url, status, risk, reason, contrast = r[0], r[1], r[2], r[3], r[4], r[5], r[6]
+            burp = r[8] if len(r) > 8 else ""
+            curl = r[7] if len(r) > 7 else ""
+            out.append("### %d. [%s] `%s %s`" % (i, risk, method, api_url))
+            out.append("")
+            out.append("- **状态码**: %s" % status)
+            out.append("- **判断依据**: %s" % reason)
+            if contrast:
+                out.append("- **带认证/不带认证对比**: %s" % contrast)
+            out.append("")
+            if burp:
+                out.append("**Burp 原始请求（Repeater 直接粘贴）:**")
+                out.append("")
+                out.append(_md_fence(burp, "http"))
+                out.append("")
+            if curl:
+                out.append("**curl 复现:**")
+                out.append("")
+                out.append(_md_fence(curl, "bash"))
+                out.append("")
+    out.append("")
+
+    # ---------------- 二、敏感信息泄露 ----------------
+    out.append("## 二、敏感信息泄露")
+    out.append("")
+    if not secret_sorted:
+        out.append("本次未检出敏感信息泄露。")
+        out.append("")
+    else:
+        out.append("| # | 风险 | 置信度 | 分数 | 类型 | 敏感值 | 所在JS |")
+        out.append("|---|---|---|---|---|---|---|")
+        for i, r in enumerate(secret_sorted, 1):
+            sev, typ, val, from_js = r[0], r[1], r[2], r[3]
+            conf = r[5] if len(r) > 5 else ""
+            score = r[6] if len(r) > 6 else ""
+            out.append("| %d | %s | %s | %s | %s | `%s` | %s |"
+                       % (i, sev, conf, score, typ, val, from_js))
+        out.append("")
+        for i, r in enumerate(secret_sorted, 1):
+            sev, typ, val, from_js, ctx = r[0], r[1], r[2], r[3], r[4]
+            conf = r[5] if len(r) > 5 else ""
+            score = r[6] if len(r) > 6 else ""
+            note = r[7] if len(r) > 7 else ""
+            out.append("### %d. [%s] %s" % (i, sev, typ))
+            out.append("")
+            out.append("- **敏感值**: `%s`" % val)
+            out.append("- **置信度**: %s（分数 %s）" % (conf, score))
+            if note:
+                out.append("- **打分依据**: %s" % note)
+            out.append("- **所在JS**: %s" % from_js)
+            if ctx:
+                out.append("- **上下文**: `%s`" % ctx.replace("`", "'"))
+            out.append("")
+            # 泄露文件为外链JS时，给出可复现的Burp原始请求
+            if isinstance(from_js, str) and from_js.startswith("http"):
+                pkt = build_burp_request(materialize_api_url(from_js)[0], "GET", user_agent=user_agent)
+                out.append("**Burp 原始请求（获取泄露文件）:**")
+                out.append("")
+                out.append(_md_fence(pkt, "http"))
+                out.append("")
+    out.append("")
+
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(out))
 
 
 def _target_dirname(url):
@@ -1330,22 +2039,55 @@ def main():
         target_stats = [s for s in all_stats if s["target"] == target]
         write_csv(os.path.join(target_output, "summary.csv"),
                   ["目标", "打包类型", "外链JS数", "内联JS数", "chunk数",
-                   "静态接口数", "是否动态抓包", "动态接口数", "接口总数", "错误信息"],
+                   "静态接口数", "是否动态抓包", "动态接口数", "接口总数", "敏感信息数", "错误信息"],
                   [[s["target"], s["bundles"], s["external_js"], s["inline_js"], s["chunk_js"],
                     s["static_count"], s["dynamic_used"], s["dynamic_count"],
-                    s["static_count"] + s["dynamic_count"], s["error"]] for s in target_stats])
+                    s["static_count"] + s["dynamic_count"],
+                    len(s.get("_secrets") or []), s["error"]] for s in target_stats])
+
+        # 该目标的敏感信息泄露结果
+        secret_rows = []
+        if cfg.get("enable_secret_scan", True) and target_stats:
+            for s in target_stats:
+                for rec in (s.get("_secrets") or []):
+                    typ, sev, val, ctx, from_js, conf, score, note = rec
+                    secret_rows.append([target, sev, typ, val, from_js, ctx, conf, score, note])
+            if secret_rows:
+                order = {"高危": 0, "中危": 1, "低危": 2}
+                secret_rows.sort(key=lambda r: (order.get(r[1], 9), -r[7]))
+                write_csv(os.path.join(target_output, "sensitive_report.csv"),
+                          ["目标", "风险级别", "信息类型", "敏感值", "所在JS", "上下文",
+                           "置信度", "置信分数", "打分依据"], secret_rows)
+                s_high = sum(1 for r in secret_rows if r[1] == "高危")
+                s_mid = sum(1 for r in secret_rows if r[1] == "中危")
+                s_low = sum(1 for r in secret_rows if r[1] == "低危")
+                log("[=] %s 敏感信息: 高危=%d 中危=%d 低危=%d -> %s"
+                    % (target, s_high, s_mid, s_low, os.path.join(target_output, "sensitive_report.csv")))
 
         # 该目标的未授权检测结果
+        unauth_rows = []
         if cfg.get("enable_unauth_scan") and target_rows:
             unauth_rows = unauth_scan(target, target_rows, cfg)
             if unauth_rows:
+                # 第9列(index 8)是Burp原始报文，仅用于MD报告，CSV只写前8列
                 write_csv(os.path.join(target_output, "unauth_report.csv"),
-                          ["目标", "请求方法", "接口URL", "状态码", "检测结果", "判断依据", "带认证/不带认证对比"],
-                          unauth_rows)
+                          ["目标", "请求方法", "接口URL", "状态码", "检测结果", "判断依据", "带认证/不带认证对比", "复现curl命令"],
+                          [r[:8] for r in unauth_rows])
                 risk_high = sum(1 for r in unauth_rows if r[4] == "高风险")
                 risk_review = sum(1 for r in unauth_rows if r[4] == "待复核")
                 log("[=] %s 未授权扫描完成: 检测=%d 高风险=%d 待复核=%d -> %s"
                     % (target, len(unauth_rows), risk_high, risk_review, target_output))
+
+        # 生成 Markdown 报告（未授权 + 敏感信息，含 Burp 可直接粘贴的原始报文）
+        md_unauth = [r[:9] for r in unauth_rows if len(r) > 4 and r[4] in ("高风险", "待复核")]
+        md_secrets = [(r[1], r[2], r[3], r[4], r[5], r[6], r[7]) for r in secret_rows]
+        try:
+            md_path = os.path.join(target_output, "report.md")
+            write_markdown_report(md_path, target, md_unauth, md_secrets,
+                                  user_agent=cfg["user_agent"], generated_at=timestamp)
+            log("[=] %s Markdown报告 -> %s" % (target, md_path))
+        except Exception as e:
+            log("  [!] 生成Markdown报告失败: %s" % str(e)[:150])
 
         log("[+] %s -> %s" % (target, target_output))
 

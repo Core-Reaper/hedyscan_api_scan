@@ -1,4 +1,4 @@
 # HedyScan API Scanner 目标列表
 # 作者：by_皓月
 # 一行一个URL，# 开头为注释
-https://global-merchant-agent.xxxx.com/#/login?redirect=%2F
+https://cashadmin.comsaw.com/login?redirect=%2F

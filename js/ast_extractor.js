@@ -73,8 +73,38 @@ function litStr(node) {
 
 const HTTP_METHODS = ['get', 'post', 'put', 'delete', 'patch', 'head', 'options'];
 
-// 接口基地址相关的键名/变量名
-const BASE_KEY = /^(base[_-]?(url|api|path|uri)|api[_-]?(base|url|host|root|prefix|path|domain|server)|vue_app_\w*(api|url|host|server)\w*|server[_-]?(url|host|api)|request[_-]?(url|base)|domain[_-]?url)$/i;
+// 以"函数形式"直接吃喝的HTTP客户端：ky(url) / got(url) / superagent(url) / request(url) / $fetch(url) 等
+// 这些客户端第一个参数即为URL，默认方法GET（options里的method会覆盖）
+const BARE_CLIENT_FNS = new Set([
+  'axios', 'ky', 'got', 'superagent', 'request', 'ofetch', '$fetch',
+  'useFetch', 'useAsyncData', 'wretch', 'umiRequest', 'fetch',
+]);
+// 成员调用中，第一个参数即作为URL的方法名（非HTTP动词但取首个字符串参数）
+const URL_FIRST_MEMBER_FNS = new Set(['request', 'fetch', 'send', 'download', 'upload']);
+
+// 接口基地址相关的键名/变量名（增强版，支持更多配置模式）
+const BASE_KEY = /^(base[_-]?(url|api|path|uri)|api[_-]?(base|url|host|root|prefix|path|domain|server)|vue_app_\w*(api|url|host|server)\w*|server[_-]?(url|host|api)|request[_-]?(url|base)|domain[_-]?url|axios[_-]?(base|url)|http[_-]?(base|url|host)|endpoint|gateway|backend|service[_-]?(url|host|api)|graphql[_-]?(url|endpoint|uri)|ws[_-]?(url|host|server|endpoint)|socket[_-]?(url|host|server))$/i;
+
+// 用于从字符串字面量中提取可能的 API 域名（包含常见API关键词）
+const API_DOMAIN_PATTERN = /^https?:\/\/[a-z0-9\-]+(?:api|admin|service|backend|gateway|cms|manage|console|portal|app)[a-z0-9\-]*\.[a-z0-9.\-]+/i;
+
+// 更宽泛的完整URL检测（用于发现任何跨域URL）
+const FULL_URL_PATTERN = /^https?:\/\/[a-z0-9\-]+(\.[a-z0-9\-]+)+(:\d+)?(\/[^\s]*)?$/i;
+
+// WebSocket URL 检测
+const WS_URL_PATTERN = /^wss?:\/\/[a-z0-9\-]+(\.[a-z0-9\-]+)+(:\d+)?(\/[^\s]*)?$/i;
+
+// 环境变量模式（VUE_APP_*, VITE_*, REACT_APP_*, NEXT_PUBLIC_* 等）
+const ENV_VAR_PATTERN = /^(VUE_APP_|VITE_|REACT_APP_|NEXT_PUBLIC_|NUXT_)[A-Z_]+(API|URL|HOST|BASE|SERVER|ENDPOINT)[A-Z_]*$/i;
+
+// 全局变量注入模式（window.xxx）
+const GLOBAL_VAR_PATTERN = /^(api|config|settings|env|runtime|app|appconfig|system|global)[_-]?(url|api|base|host|server|endpoint|config|settings)?$/i;
+
+// SSR 框架注入变量
+const SSR_VARS = ['__NUXT__', '__NEXT_DATA__', '__INITIAL_STATE__', '__APP_DATA__', '__PRELOADED_STATE__'];
+
+// Proxy 配置中的 target 字段
+const PROXY_TARGET_KEYS = /^(target|upstream|proxy[_-]?url|proxy[_-]?host)$/i;
 
 
 // chunk URL函数只允许"纯字符串拼接"：白名单节点 + 禁止任何调用/任意属性访问，防止目标JS借vm执行恶意代码
@@ -160,13 +190,319 @@ function extractViaAst(rootCode) {
   const apiMethods = {};
   const apiBodies = {};
   const baseUrls = new Set();
+  const trustedBaseUrls = new Set();  // 仅来自显式配置键名/环境变量，可信度更高
+  const routePaths = new Set();        // 前端路由路径(Vue Router 的 path/redirect)，非后端接口
+  const memberAssigns = new Map();     // "obj.prop" -> valueNode，用于还原运行时常量池 POOL.url="/x"
 
-  // 记录疑似“接口基地址”的配置：baseURL / baseUrl / VUE_APP_BASE_API / apiUrl 等键或变量名对应的字符串字面量
-  const recordBase = (name, valNode) => {
-    if (!name || !BASE_KEY.test(name)) return;
-    const v = litStr(valNode);
+  // 静态求值：还原字符串拼接与常见混淆，用于识别业务前缀与接口路径。
+  // 支持：+、.concat()、模板字符串、变量引用（含多层间接）、数组/对象查表、
+  //       String.fromCharCode、atob、split/reverse/join/slice/replace、三元、IIFE。
+  // scope 用于把标识符解析到其词法绑定，避免不同模块同名压缩变量互相污染。
+  // locals 用于 IIFE/函数体里对"形参"的临时绑定。
+  const EVAL_GUARD = new Set();  // 递归防护：防止自引用声明导致无限递归
+
+  // 沿词法绑定回溯，得到"原始表达式节点"（标识符 -> 其 VariableDeclarator 的 init），返回 {node, scope}
+  function resolveNode(node, scope) {
+    let cur = node;
+    const guard = new Set();
+    while (cur && cur.type === 'Identifier' && scope && typeof scope.getBinding === 'function') {
+      const b = scope.getBinding(cur.name);
+      if (!b || !b.path || !b.path.node || b.path.node.type !== 'VariableDeclarator') return null;
+      const dp = b.path.node;
+      if (guard.has(dp)) return null;
+      guard.add(dp);
+      cur = dp.init;
+      scope = b.path.scope;
+    }
+    if (!cur) return null;
+    return { node: cur, scope };
+  }
+
+  // 求值为"字符串数组"（数组字面量 / split / reverse / slice），失败返回 null
+  function evalStringList(node, scope, locals) {
+    const r = resolveNode(node, scope);
+    if (!r) return null;
+    const n = r.node;
+    if (n.type === 'ArrayExpression') {
+      const out = [];
+      for (const el of n.elements) {
+        if (!el) { out.push(''); continue; }
+        if (el.type === 'SpreadElement') return null;
+        const v = staticEval(el, r.scope, locals);
+        if (v === null) return null;
+        out.push(v);
+      }
+      return out;
+    }
+    if (n.type === 'CallExpression' && n.callee.type === 'MemberExpression' && !n.callee.computed && n.callee.property) {
+      const prop = n.callee.property.name;
+      if (prop === 'split') {
+        const base = staticEval(n.callee.object, r.scope, locals);
+        const sep = n.arguments[0] ? staticEval(n.arguments[0], r.scope, locals) : '';
+        if (base !== null && sep !== null) return sep === '' ? base.split('') : base.split(sep);
+      } else if (prop === 'reverse') {
+        const arr = evalStringList(n.callee.object, r.scope, locals);
+        if (arr) return arr.slice().reverse();
+      } else if (prop === 'slice') {
+        const arr = evalStringList(n.callee.object, r.scope, locals);
+        if (arr) {
+          const a = n.arguments[0] ? staticEval(n.arguments[0], r.scope, locals) : null;
+          const b = n.arguments[1] ? staticEval(n.arguments[1], r.scope, locals) : null;
+          return arr.slice(a === null ? 0 : parseInt(a, 10), b === null ? undefined : parseInt(b, 10));
+        }
+      }
+    }
+    return null;
+  }
+
+  function staticEval(node, scope, locals) {
+    if (!node) return null;
+    switch (node.type) {
+      case 'StringLiteral':
+        return node.value;
+      case 'NumericLiteral':
+        return String(node.value);
+      case 'BooleanLiteral':
+        return String(node.value);
+      case 'TemplateLiteral': {
+        let out = '';
+        for (let i = 0; i < node.quasis.length; i++) {
+          out += (node.quasis[i].value && node.quasis[i].value.cooked) || '';
+          if (i < node.expressions.length) {
+            const ev = staticEval(node.expressions[i], scope, locals);
+            if (ev === null) return null;
+            out += ev;
+          }
+        }
+        return out;
+      }
+      case 'BinaryExpression': {
+        const op = node.operator;
+        const l = staticEval(node.left, scope, locals);
+        if (l === null) return null;
+        if (op === '+') {
+          const r = staticEval(node.right, scope, locals);
+          if (r === null) return null;
+          return l + r;
+        }
+        // 静态比较（供三元条件还原）：env==="prod"
+        if (op === '===' || op === '==' || op === '!==') {
+          const r = staticEval(node.right, scope, locals);
+          if (r === null) return null;
+          const eq = (l === r);
+          return String(op === '!==' ? !eq : eq);
+        }
+        return null;
+      }
+      case 'ConditionalExpression': {
+        const t = staticEval(node.test, scope, locals);
+        if (t === 'true') return staticEval(node.consequent, scope, locals);
+        if (t === 'false') return staticEval(node.alternate, scope, locals);
+        // 条件无法确定时，若两分支静态同值也可确定
+        const c = staticEval(node.consequent, scope, locals);
+        const a = staticEval(node.alternate, scope, locals);
+        if (c !== null && c === a) return c;
+        return null;
+      }
+      // 数组/对象查表：T[0]、tbl["a"]、api.base
+      case 'MemberExpression': {
+        // 运行时常量池：POOL.url = "/x"; get(POOL.url)  —— 属性在对象字面量之外赋值
+        if (node.object.type === 'Identifier' && !node.computed && node.property && node.property.name) {
+          const vn = memberAssigns.get(node.object.name + "." + node.property.name);
+          if (vn) {
+            const v = staticEval(vn, scope, locals);
+            if (v !== null) return v;
+          }
+        }
+        const r = resolveNode(node.object, scope);
+        if (!r) return null;
+        let key;
+        if (node.computed) key = staticEval(node.property, r.scope, locals);
+        else key = node.property && (node.property.name || keyName(node.property));
+        if (key === null) return null;
+        if (r.node.type === 'ArrayExpression') {
+          const idx = parseInt(key, 10);
+          if (!isNaN(idx) && r.node.elements[idx]) return staticEval(r.node.elements[idx], r.scope, locals);
+          return null;
+        }
+        if (r.node.type === 'ObjectExpression') {
+          for (const p of r.node.properties) {
+            if (p.type === 'ObjectProperty' && keyName(p.key) === key) return staticEval(p.value, r.scope, locals);
+          }
+          return null;
+        }
+        return null;
+      }
+      case 'CallExpression': {
+        const c = node.callee;
+        // IIFE：立即执行函数 (function(x){return x+"/a"})(base)
+        if (c.type === 'FunctionExpression' || c.type === 'ArrowFunctionExpression') {
+          const body = c.body;
+          let ret = null;
+          if (body.type === 'BlockStatement') {
+            for (const st of body.body) {
+              if (st.type === 'ReturnStatement') { ret = st.argument; break; }
+            }
+          } else {
+            ret = body;  // 箭头函数简洁体
+          }
+          if (!ret) return null;
+          const child = Object.assign({}, locals);
+          c.params.forEach((p, i) => {
+            if (p.type === 'Identifier') {
+              const v = staticEval(node.arguments[i], scope, locals);
+              if (v !== null) child[p.name] = v;
+            }
+          });
+          return staticEval(ret, scope, child);
+        }
+        if (c.type === 'Identifier') {
+          // atob("L2FwaS9hZG1pbg==")
+          if (c.name === 'atob' && node.arguments[0]) {
+            const s = staticEval(node.arguments[0], scope, locals);
+            if (s !== null) {
+              try { return Buffer.from(s, 'base64').toString('binary'); } catch (e) { return null; }
+            }
+          }
+          return null;
+        }
+        if (c.type === 'MemberExpression' && !c.computed && c.property) {
+          const prop = c.property.name;
+          // String.fromCharCode(47,97,...)
+          if (prop === 'fromCharCode' && c.object.type === 'Identifier' && c.object.name === 'String') {
+            let out = '';
+            for (const a of node.arguments) {
+              const v = staticEval(a, scope, locals);
+              if (v === null) return null;
+              out += String.fromCharCode(parseInt(v, 10));
+            }
+            return out;
+          }
+          // "".concat(...)
+          if (prop === 'concat') {
+            let base = staticEval(c.object, scope, locals);
+            if (base === null) return null;
+            for (const a of node.arguments) {
+              const ev = staticEval(a, scope, locals);
+              if (ev === null) return null;
+              base += ev;
+            }
+            return base;
+          }
+          // [...].join(sep) / "x".split("").reverse().join("")
+          if (prop === 'join') {
+            const arr = evalStringList(c.object, scope, locals);
+            if (arr) {
+              const sep = node.arguments[0] ? staticEval(node.arguments[0], scope, locals) : ',';
+              if (sep === null) return null;
+              return arr.join(sep);
+            }
+            return null;
+          }
+          // "x".replace(a,b) / replaceAll  （a 支持字面量正则 /re/g）
+          if (prop === 'replace' || prop === 'replaceAll') {
+            const base = staticEval(c.object, scope, locals);
+            if (base === null) return null;
+            const a0 = node.arguments[0];
+            const to = node.arguments[1] ? staticEval(node.arguments[1], scope, locals) : null;
+            if (to === null) return null;
+            if (a0 && a0.type === 'RegExpLiteral') {
+              try {
+                const re = new RegExp(a0.pattern, (a0.flags || '') + (prop === 'replaceAll' && !(a0.flags || '').includes('g') ? 'g' : ''));
+                return base.replace(re, to);
+              } catch (e) { return null; }
+            }
+            const from = staticEval(a0, scope, locals);
+            if (from === null) return null;
+            return prop === 'replaceAll' ? base.split(from).join(to) : base.replace(from, to);
+          }
+        }
+        return null;
+      }
+      case 'Identifier': {
+        if (locals && Object.prototype.hasOwnProperty.call(locals, node.name)) return locals[node.name];
+        if (!scope || typeof scope.getBinding !== 'function') return null;
+        const b = scope.getBinding(node.name);
+        if (b && b.path && b.path.node && b.path.node.type === 'VariableDeclarator') {
+          const dp = b.path.node;
+          // 递归防护：正在解析的声明节点不再重复进入
+          if (EVAL_GUARD.has(dp)) return null;
+          EVAL_GUARD.add(dp);
+          try {
+            return staticEval(dp.init, b.path.scope, locals);
+          } finally {
+            EVAL_GUARD.delete(dp);
+          }
+        }
+        return null;
+      }
+      default:
+        return null;
+    }
+  }
+
+  // 明显的静态资源/CDN域名，不应被当作API基地址
+  const CDN_HOST = /(^|\.)(cdn|static|assets?|img|image|images|oss|cos|s3|unpkg|jsdelivr|bootcdn|alicdn|qiniu|cloudfront)\b/i;
+
+  // 以 "." / "-" 切分host后按整段匹配API关键词，避免 "cashadmin" 命中 "admin" 之类的子串误判
+  const API_HOST_LABEL = /^(api|admin|service|backend|gateway|cms|manage|console|portal|server)$/i;
+  const hostLooksApi = (host) => host.split(/[.\-]/).some((seg) => API_HOST_LABEL.test(seg));
+
+  // 统一的 baseURL 登记入口：先过滤 CDN/静态域名，再决定是否加入可信集合
+  const addBase = (v, trusted, tag) => {
+    if (!v || baseUrls.has(v)) return;
+    // 提取host：支持 https://host、http://host、协议相对 //host
+    const h = (String(v).match(/^(?:https?:)?\/\/([^\/]+)/i) || [])[1] || '';
+    if (h && CDN_HOST.test(h)) return;  // CDN/静态域名直接丢弃
+    baseUrls.add(v);
+    if (trusted && h) trustedBaseUrls.add(v);
+    if (tag) process.stderr.write(`[ast] ${tag}: ${v}\n`);
+  };
+
+  // 启发式来源（字符串字面量/三元/数组等）加入 baseUrls；这些来源不可信
+  const addHeuristicBase = (v, tag) => addBase(v, false, tag);
+
+  // 记录疑似"接口基地址"的配置（增强版，覆盖更多场景）
+  const recordBase = (name, valNode, scope) => {
+    if (!name) return;
+    // litStr 优先；失败则尝试静态求值（还原 "//ms.".concat(...) 之类的拼接）
+    let v = litStr(valNode);
+    if (v === null) v = staticEval(valNode, scope);
     if (!v || v.length > 300 || /[\s<>"'`]/.test(v)) return;
-    if (/^(https?:)?\/\/[^\/]+/i.test(v) || /^\/[A-Za-z0-9_\-.\/]+$/.test(v) && v !== '/') baseUrls.add(v);
+    const isUrlOrPath = /^(https?:)?\/\/[^\/]+/i.test(v) || (/^\/[A-Za-z0-9_\-.\/]+$/.test(v) && v !== '/');
+
+    // 1. 配置键名（baseURL, apiUrl, endpoint, graphqlUrl, wsUrl 等）-> 可信
+    if (BASE_KEY.test(name)) {
+      if (isUrlOrPath) addBase(v, true, `从配置键名 ${name} 检测到baseURL`);
+      return;
+    }
+
+    // 2. 环境变量名（VUE_APP_*, VITE_*, REACT_APP_* 等）-> 可信
+    if (ENV_VAR_PATTERN.test(name)) {
+      if (isUrlOrPath) addBase(v, true, `从环境变量 ${name} 检测到baseURL`);
+      return;
+    }
+
+    // 3. 全局变量名（api_url, config.api 等）-> 可信
+    if (GLOBAL_VAR_PATTERN.test(name)) {
+      if (isUrlOrPath) addBase(v, true, `从全局变量 ${name} 检测到baseURL`);
+      return;
+    }
+
+    // 4. proxy target 配置键名 -> 不可信（是代理上游，未必是前端实际请求域名）
+    if (PROXY_TARGET_KEYS.test(name)) {
+      if (/^(https?:)?\/\/[^\/]+/i.test(v)) addBase(v, false, `从proxy配置键名 ${name} 检测到baseURL`);
+      return;
+    }
+
+    // 5. 完整的跨域URL，且 host 的某一整段是API关键词 -> 不可信
+    if (FULL_URL_PATTERN.test(v) && /^https?:\/\//i.test(v)) {
+      const h = (v.match(/^https?:\/\/([^\/]+)/i) || [])[1] || '';
+      if (h && hostLooksApi(h)) addBase(v, false, '从跨域URL检测到baseURL');
+    }
+
+    // 6. WebSocket URL -> 不可信
+    if (WS_URL_PATTERN.test(v)) addBase(v, false, '检测到WebSocket URL');
   };
 
   // 收集chunk URL函数的源码(已去除publicPath引用)和其内部对象字面量的key(即chunk id)
@@ -260,28 +596,48 @@ function extractViaAst(rootCode) {
     }
   };
 
-  // 从对象参数中取 {url, method|type}
-  const fromOptions = (obj, defMethod) => {
+  // 从对象参数中取 {url, method|type}；url 支持拼接表达式静态求值
+  const fromOptions = (obj, defMethod, scope) => {
     let url = null;
     let method = null;
     for (const prop of obj.properties) {
       if (prop.type !== 'ObjectProperty') continue;
       const k = keyName(prop.key);
-      if (k === 'url') url = litStr(prop.value);
+      if (k === 'url') url = staticEval(prop.value, scope);
       else if (k === 'method' || k === 'type') method = litStr(prop.value);
     }
     return { url, method: method || defMethod };
   };
+
+  // 首参为标识符时，回溯其词法绑定，解析成对象字面量（如 const cfg={url:"/x"}; axios(cfg)）
+  const resolveObjectArg = (node, scope) => {
+    if (!node) return null;
+    if (node.type === 'ObjectExpression') return node;
+    if (node.type === 'Identifier' && scope && typeof scope.getBinding === 'function') {
+      const b = scope.getBinding(node.name);
+      if (b && b.path && b.path.node && b.path.node.type === 'VariableDeclarator') {
+        const dp = b.path.node;
+        if (EVAL_GUARD.has(dp)) return null;
+        EVAL_GUARD.add(dp);
+        try {
+          return resolveObjectArg(dp.init, b.path.scope);
+        } finally {
+          EVAL_GUARD.delete(dp);
+        }
+      }
+    }
+    return null;
+  };
   // 识别 fetch / axios / $.ajax / xhr.open / 其他 request({url,method}) 调用
-  const recordHttpCall = (callee, args) => {
+  const recordHttpCall = (callee, args, scope) => {
     const a0 = args[0];
     const a1 = args[1];
     if (callee.type === 'Identifier' && callee.name === 'fetch') {
-      const u = litStr(a0);
+      const u = staticEval(a0, scope);
       if (u === null) return;
       let m = 'GET';
       if (a1 && a1.type === 'ObjectExpression') {
-        m = fromOptions(a1, 'GET').method;
+        m = fromOptions(a1, 'GET', scope).method;
         // 提取 fetch 的 body 参数
         for (const prop of a1.properties) {
           if (prop.type === 'ObjectProperty') {
@@ -295,18 +651,51 @@ function extractViaAst(rootCode) {
       setMethod(u, m);
       return;
     }
+    // 直接以URL为首参的客户端函数：axios(url) / ky(url) / got(url) / superagent(url) / request(url, opts) / ofetch(url)
+    if (callee.type === 'Identifier' && BARE_CLIENT_FNS.has(callee.name)) {
+      // axios(cfgVar) / client(cfgVar)：首参为对象变量时回溯其字面量配置
+      const cfgObj = resolveObjectArg(a0, scope);
+      if (cfgObj) {
+        const { url, method } = fromOptions(cfgObj, null, scope);
+        if (url) {
+          setMethod(url, method || 'GET');
+          for (const prop of cfgObj.properties) {
+            if (prop.type === 'ObjectProperty') {
+              const k = keyName(prop.key);
+              if (k === 'body' || k === 'data') recordBody(url, prop.value);
+            }
+          }
+        }
+        return;
+      }
+      const u = staticEval(a0, scope);
+      if (u !== null && u !== '') {
+        let m = 'GET';
+        if (a1 && a1.type === 'ObjectExpression') {
+          m = fromOptions(a1, 'GET', scope).method;
+          for (const prop of a1.properties) {
+            if (prop.type === 'ObjectProperty') {
+              const k = keyName(prop.key);
+              if (k === 'body' || k === 'data') recordBody(u, prop.value);
+            }
+          }
+        }
+        setMethod(u, m);
+      }
+      return;
+    }
     if (callee.type === 'MemberExpression' && !callee.computed && callee.property) {
       const name = callee.property.name;
       // xhr.open("POST", url)
       if (name === 'open' && args.length >= 2) {
         const m = litStr(a0);
-        const u = litStr(a1);
+        const u = staticEval(a1, scope);
         if (m && u !== null) setMethod(u, m);
         return;
       }
       // axios.post(url) / http.get(url) / this.$http.delete(url) 等
       if (HTTP_METHODS.includes(name) && a0) {
-        const u = litStr(a0);
+        const u = staticEval(a0, scope);
         if (u !== null && (u.startsWith('/') || /^(https?:)?\/\//.test(u) || /\//.test(u))) {
           setMethod(u, name);
           // POST/PUT/PATCH 的第二个参数是 body
@@ -316,10 +705,32 @@ function extractViaAst(rootCode) {
           return;
         }
       }
+      // 首参即URL的成员调用：navigator.sendBeacon(url, data) / $.request(url, opts) / client.fetch(url) 等
+      if (URL_FIRST_MEMBER_FNS.has(name) || name === 'sendBeacon') {
+        const u = staticEval(a0, scope);
+        if (u !== null && u !== '' && (u.startsWith('/') || /^(https?:)?\/\//.test(u) || /\//.test(u))) {
+          setMethod(u, 'GET');  // 后续如有 options.method 会由 config 分支覆盖
+        }
+      }
+      // axios(configVar) / client(configVar)：首参为标识符，回溯到对象字面量再取 url/method
+      const resolved = resolveObjectArg(a0, scope);
+      if (resolved) {
+        const { url, method } = fromOptions(resolved, null, scope);
+        if (url) {
+          setMethod(url, method || 'GET');
+          for (const prop of resolved.properties) {
+            if (prop.type === 'ObjectProperty') {
+              const k = keyName(prop.key);
+              if (k === 'data' || k === 'body') recordBody(url, prop.value);
+            }
+          }
+        }
+        return;
+      }
     }
     // axios({url, method}) / $.ajax({url, type}) / request({url, method})
     if (a0 && a0.type === 'ObjectExpression') {
-      const { url, method } = fromOptions(a0, null);
+      const { url, method } = fromOptions(a0, null, scope);
       if (url) {
         setMethod(url, method || 'GET');
         // 提取 data 或 body 属性
@@ -337,26 +748,73 @@ function extractViaAst(rootCode) {
 
   const visitors = {
     StringLiteral(path) {
-      if (path.node.value) strings.add(path.node.value);
+      const v = path.node.value;
+      if (v) {
+        strings.add(v);
+        // 自动检测代码中出现的 API 域名字符串（过滤CDN域名）
+        if (API_DOMAIN_PATTERN.test(v)) addHeuristicBase(v, '检测到API域名');
+        if (WS_URL_PATTERN.test(v)) addHeuristicBase(v, '检测到WebSocket URL');
+      }
     },
     TemplateLiteral(path) {
       // 仅提取无插值的静态模板；含表达式的拼接属运行时值，静态无法求值，交给动态抓包
       if (path.node.expressions.length === 0) {
         const v = path.node.quasis.map((q) => (q.value && q.value.cooked) || '').join('');
-        if (v) strings.add(v);
+        if (v) {
+          strings.add(v);
+          // 自动检测模板字符串中的 API 域名（过滤CDN域名）
+          if (API_DOMAIN_PATTERN.test(v)) addHeuristicBase(v, '检测到API域名');
+          if (WS_URL_PATTERN.test(v)) addHeuristicBase(v, '检测到WebSocket URL');
+        }
       }
-    },
-    ObjectProperty(path) {
-      recordBase(keyName(path.node.key), path.node.value);
     },
     VariableDeclarator(path) {
       const { id, init } = path.node;
-      if (id && id.type === 'Identifier') recordBase(id.name, init);
+      if (id && id.type === 'Identifier') {
+        recordBase(id.name, init, path.scope);
+        // 检测 SSR 框架注入的全局变量（如：const config = __NUXT__.config）
+        if (init && init.type === 'MemberExpression') {
+          let obj = init.object;
+          // 遍历成员表达式链，查找 SSR 变量
+          while (obj) {
+            if (obj.type === 'Identifier' && SSR_VARS.includes(obj.name)) {
+              // 提取属性路径作为配置键名
+              const propPath = [];
+              let curr = init;
+              while (curr.type === 'MemberExpression' && curr.property) {
+                if (curr.property.type === 'Identifier') {
+                  propPath.unshift(curr.property.name);
+                }
+                curr = curr.object;
+              }
+              const configKey = propPath.join('.');
+              // 如果是从 SSR 变量提取的配置，尝试记录
+              const v = litStr(init);
+              if (v && /^(https?:)?\/\/[^\/]+/i.test(v)) {
+                addHeuristicBase(v, `从SSR变量 ${obj.name}.${configKey} 检测到baseURL`);
+              }
+              break;
+            }
+            obj = obj.object;
+          }
+        }
+      }
     },
     AssignmentExpression(path) {
       const { left, right } = path.node;
-      if (left.type === 'Identifier') recordBase(left.name, right);
-      else if (left.type === 'MemberExpression' && !left.computed && left.property) recordBase(left.property.name, right);
+      if (left.type === 'Identifier') recordBase(left.name, right, path.scope);
+      else if (left.type === 'MemberExpression' && !left.computed && left.property) {
+        // 运行时常量池：POOL.url = "/x"; 记录 obj.prop -> 右值，供 staticEval 还原 POOL.url
+        if (left.object.type === 'Identifier' && left.property.type === 'Identifier') {
+          memberAssigns.set(left.object.name + "." + left.property.name, right);
+        }
+        recordBase(left.property.name, right, path.scope);
+        // 检测 window.xxx = "https://api.xxx.com" 形式的全局变量赋值
+        if (left.object.type === 'Identifier' && left.object.name === 'window' && left.property.type === 'Identifier') {
+          const v = litStr(right);
+          if (v && /^(https?:)?\/\/[^\/]+/i.test(v)) addHeuristicBase(v, `从window全局变量 ${left.property.name} 检测到baseURL`);
+        }
+      }
       if (left.type !== 'MemberExpression' || left.computed || !left.property) return;
       // webpack5: __webpack_require__.u = e => "..."
       if (left.property.name === 'u' &&
@@ -375,13 +833,86 @@ function extractViaAst(rootCode) {
       const s = code.slice(n.start, n.end);
       if (/\.p\s*\+/.test(s) && /\.js["']/.test(s)) collectChunkFn(path);
     },
+    // 检测数组元素中的 API URL（如：urls = ["https://api.xxx.com"]）
+    ArrayExpression(path) {
+      const { elements } = path.node;
+      for (const elem of elements) {
+        if (elem && elem.type === 'StringLiteral') {
+          const v = elem.value;
+          if (API_DOMAIN_PATTERN.test(v)) addHeuristicBase(v, '从数组元素检测到API域名');
+          if (WS_URL_PATTERN.test(v)) addHeuristicBase(v, '从数组元素检测到WebSocket URL');
+        }
+      }
+    },
+    // 检测函数参数默认值中的 API URL（如：function init(apiUrl = "https://api.xxx.com")）
+    AssignmentPattern(path) {
+      const { left, right } = path.node;
+      if (left.type === 'Identifier') {
+        const paramName = left.name;
+        // 检查参数名是否匹配 baseURL 相关键名
+        if (BASE_KEY.test(paramName) || ENV_VAR_PATTERN.test(paramName) || GLOBAL_VAR_PATTERN.test(paramName)) {
+          const v = litStr(right);
+          if (v && /^(https?:)?\/\/[^\/]+/i.test(v)) addHeuristicBase(v, `从函数参数默认值 ${paramName} 检测到baseURL`);
+          if (v && WS_URL_PATTERN.test(v)) addHeuristicBase(v, `从函数参数默认值 ${paramName} 检测到WebSocket URL`);
+        }
+      }
+    },
+    // 检测对象属性中的 API URL（如：config = { apiUrl: "https://api.xxx.com" }）
+    ObjectProperty(path) {
+      recordBase(keyName(path.node.key), path.node.value, path.scope);
+      // 收集前端路由路径：Vue Router 路由对象的 path/redirect 字段（非后端接口）
+      const k = keyName(path.node.key);
+      if ((k === 'path' || k === 'redirect') && path.node.value &&
+          (path.node.value.type === 'StringLiteral' ||
+           (path.node.value.type === 'TemplateLiteral' && path.node.value.expressions.length === 0))) {
+        const v = litStr(path.node.value);
+        if (v && v.startsWith('/')) routePaths.add(v);
+      }
+    },
+    // 检测 process.env.* 环境变量（如：process.env.VUE_APP_API_URL）
+    // 注意：process.env 的值通常在构建时被替换，但有时会保留为字符串字面量
+    MemberExpression(path) {
+      const { object, property } = path.node;
+      // 检测 process.env.VUE_APP_XXX 或 process.env.VITE_XXX 等
+      if (object.type === 'MemberExpression' && 
+          object.object.type === 'Identifier' && 
+          object.object.name === 'process' &&
+          object.property.type === 'Identifier' &&
+          object.property.name === 'env' &&
+          property.type === 'Identifier') {
+        const envName = property.name;
+        // 检查变量名是否匹配环境变量模式
+        if (ENV_VAR_PATTERN.test(envName)) {
+          // 如果父节点是赋值语句，尝试提取值
+          const parent = path.parent;
+          if (parent && parent.type === 'VariableDeclarator' && parent.init) {
+            const v = litStr(parent.init);
+            if (v && /^(https?:)?\/\/[^\/]+/i.test(v)) addHeuristicBase(v, `从process.env.${envName} 检测到baseURL`);
+          }
+        }
+      }
+    },
+    // 检测逻辑或表达式中的 API URL（如：config.baseURL || 'https://api.xxx.com'）
+    LogicalExpression(path) {
+      const { left, right } = path.node;
+      if (path.node.operator === '||') {
+        if (right.type === 'StringLiteral' && API_DOMAIN_PATTERN.test(right.value)) addHeuristicBase(right.value, '从逻辑或表达式检测到baseURL');
+        if (left.type === 'StringLiteral' && API_DOMAIN_PATTERN.test(left.value)) addHeuristicBase(left.value, '从逻辑或表达式检测到baseURL');
+      }
+    },
+    // 检测三元表达式中的 API URL（如：env === 'production' ? prodUrl : devUrl）
+    ConditionalExpression(path) {
+      const { consequent, alternate } = path.node;
+      if (consequent.type === 'StringLiteral' && API_DOMAIN_PATTERN.test(consequent.value)) addHeuristicBase(consequent.value, '从三元表达式检测到baseURL');
+      if (alternate.type === 'StringLiteral' && API_DOMAIN_PATTERN.test(alternate.value)) addHeuristicBase(alternate.value, '从三元表达式检测到baseURL');
+    },
     CallExpression(path) {
       const { callee, arguments: args } = path.node;
       if (callee.type === 'Import') {
         if (args[0] && args[0].type === 'StringLiteral') dynamicImports.add(args[0].value);
         return;
       }
-      recordHttpCall(callee, args);
+      recordHttpCall(callee, args, path.scope);
       if (callee.type === 'Identifier' && callee.name === 'eval' && args[0] &&
           args[0].type === 'StringLiteral' && evalCodes.length < 5000) {
         evalCodes.push(args[0].value);
@@ -413,6 +944,20 @@ function extractViaAst(rootCode) {
           }
         }
       }
+    },
+    // new WebSocket(url) / new EventSource(url) / new URL(path, base)
+    NewExpression(path) {
+      const { callee, arguments: args } = path.node;
+      if (callee.type !== 'Identifier') return;
+      const u = staticEval(args && args[0], path.scope);
+      if (u === null || u === '') return;
+      if (callee.name === 'WebSocket' || callee.name === 'EventSource') {
+        // 只有带host的绝对地址才作为base候选；相对路径（如 /api/sse/stream）交给普通接口提取
+        if (/^(?:https?:)?\/\/[^\/]+/i.test(u)) addHeuristicBase(u, `检测到${callee.name} URL`);
+        else if (u.startsWith('/')) setMethod(u, 'GET');
+      } else if (callee.name === 'URL' && u.startsWith('/')) {
+        setMethod(u, 'GET');
+      }
     }
   };
 
@@ -437,7 +982,9 @@ function extractViaAst(rootCode) {
     amdPaths,
     apiMethods,
     apiBodies,
-    baseUrls: Array.from(baseUrls)
+    baseUrls: Array.from(baseUrls),
+    trustedBaseUrls: Array.from(trustedBaseUrls),
+    routePaths: Array.from(routePaths)
   };
 }
 
@@ -467,6 +1014,8 @@ function run(code) {
     api_methods: r.apiMethods,
     api_bodies: r.apiBodies,
     base_urls: r.baseUrls,
+    trusted_base_urls: r.trustedBaseUrls || [],
+    route_paths: r.routePaths || [],
     regex_strings: regexStrings
   }));
 }
