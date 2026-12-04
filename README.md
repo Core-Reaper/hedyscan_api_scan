@@ -11,9 +11,10 @@
 | 维度 | 能力 | 实现要点 |
 |------|------|----------|
 | **穿透** | AST 抽象语法树解析 | `@babel/parser` + `@babel/traverse` 精确定位调用点，非正则盲匹配 |
-| **穿透** | 动态 JS 插桩 | 静态为 0 时自动降级 Puppeteer 插桩，hook `fetch`/`XHR` 实时捕获真实请求 |
+| **穿透** | 动态 JS 插桩 | 静态取不到可信 baseURL 时自动降级 Puppeteer：hook `fetch`/`XHR`/`axios` 实时捕获真实请求 |
+| **实证** | 登录触发 + baseURL 反推 | 自动识别登录表单用 mock 值提交，捕获真实登录接口，用「登录URL − 末端endpoint」反推业务前缀（如 `/index.php`）并回填修正静态结果 |
 | **溯源** | 隐藏 API 自动挖掘 | 静态求值还原 `.concat()`/`+`/模板串/查表/`atob`/`String.fromCharCode` 等拼接与混淆，穿透 webpack/Vite/RequireJS 各打包形态 |
-| **溯源** | 业务前缀智能还原 | 从 `"/api/".concat("admin","/")` 还原出 `/api/admin/xxx`，跨模块回溯压缩变量 |
+| **溯源** | 业务前缀智能还原 | 从 `"/api/".concat("admin","/")` 还原出 `/api/admin/xxx`；`location.origin+"/index.php"` 这类动态 baseURL 按访问域名补全，`index.php` 伪静态前缀不丢；多后端按路径前缀分流 |
 | **推导** | 参数结构推导 | AST 提取请求体键名 + 嵌套结构，结合 URL 路径语义推断字段类型 |
 | **构造** | 仿真测试数据生成 | 按字段名/路径/业务场景智能生成类型匹配的 mock 数据，支撑真实发包 |
 | **检测** | 未授权访问自动化 | 高并发线程池批量发起无认证请求，状态码 + 数据特征 + 带认证相似度多重判定 |
@@ -24,13 +25,13 @@
 | 功能 | 说明 |
 |------|------|
 | **API 接口提取** | 静态 AST 解析 + 动态 Puppeteer 抓包，全面提取前端 JS 中的 API 路径 |
-| **业务前缀自动识别** | 还原 `"/api/".concat("admin","/")` 等拼接，正确还原 `/api/admin/xxx` 业务前缀 |
+| **业务前缀自动识别** | 还原 `"/api/".concat("admin","/")` 等拼接，正确还原 `/api/admin/xxx` 业务前缀；`location.origin+"/index.php"` 动态 baseURL 按访问域名补全 |
 | **混淆代码还原** | 支持数组/对象查表、`String.fromCharCode`、`atob`、`split().reverse().join()`、多层变量间接、三元、IIFE、运行时常量池等混淆写法 |
 | **请求方法识别** | 从 `fetch`/`axios`/`ky`/`got`/`$.ajax`/`xhr.open` 等调用中识别 GET/POST/PUT/DELETE 等方法 |
 | **请求体参数分析** | AST 阶段提取 POST/PUT/PATCH 请求体的参数结构和键名 |
 | **curl 命令生成** | 为每个接口生成可直接执行的 curl 命令，含智能 mock 数据 |
 | **智能 Mock 数据** | 根据字段名、URL路径、业务场景自动生成类型匹配的模拟参数 |
-| **baseURL 检测** | 自动识别 JS 中的接口基地址配置，正确拼接后端域名 |
+| **baseURL 检测** | 自动识别 JS 中的接口基地址配置（含 `location.origin` 动态拼接、Vite `BASE_URL`、qiankun publicPath），多后端按路径前缀分流，子目录部署自动补全 |
 | **前端路由过滤** | 自动识别并剔除 Vue Router/React Router 的前端路由路径，避免混入接口结果 |
 | **敏感信息检测** | 从 JS 中挖掘硬编码 AK/SK、账号口令、内网资产 IP/主机名等泄露 |
 | **多特征置信度打分** | 正则权重 + 熵特征 + 模式特征 + 上下文特征综合打分，阈值分层降噪，误报率极低 |
@@ -53,9 +54,10 @@ targets.txt ──> 请求页面HTML ──> 提取 外链/内联 script、prefe
         │         ├─ 检测敏感信息（AK/SK、账号口令、内网资产）──> 多特征置信度打分 + 阈值降噪
         │         └─ 自动识别并下载懒加载 chunk / 动态 import / AMD 依赖，递归解析
         │
-        ├─ 静态接口数 > 0 ──────────────────────┐
-        └─ 静态接口数 = 0 ──> Puppeteer 动态抓包 ─┤
-                              (仅 fetch/xhr)      ▼
+        ├─ 静态接口数 > 0 且 baseURL 可信 ──────────────────────┐
+        └─ 需要取真值时 ──> Puppeteer 动态抓包 + 主动触发登录 ───┤
+                            (hook fetch/XHR/axios，仅记业务请求)  ▼
+                             动态推导 baseURL(登录URL - endpoint) -> 回填修正静态结果
                              去重 + 过滤前端路由 + 过滤静态/上传目录
                                               ▼
                               生成 curl 命令 + 智能 mock body
@@ -268,9 +270,13 @@ output/20260115_143022/
 |---|---|---|
 | `concurrency` | 5 | 全局并发上限（同时进行的 HTTP 请求 / node 子进程数） |
 | `request_timeout` | 15 | 单次请求超时（秒），也是 Puppeteer 导航超时基数 |
-| `enable_dynamic` | true | 静态结果为 0 时是否自动降级动态抓包 |
+| `enable_dynamic` | true | 静态结果为 0 / baseURL 缺失 / 域名不一致 / 接口探活全 404 时，是否启用动态抓包取真值 |
 | `puppeteer_wait_ms` | 3000 | 页面加载/点击后额外等待抓包时长（毫秒） |
 | `login_button_selector` | "" | 动态阶段要点击的按钮 CSS 选择器，如 `#login-btn`；留空不点击 |
+| `dynamic_auto_login` | true | 动态阶段自动识别登录表单并提交，捕获真实登录接口以反推业务前缀 |
+| `dynamic_mock_user` | "test" | 自动登录用的 mock 账号（不读取真实凭据） |
+| `dynamic_mock_pass` | "test123" | 自动登录用的 mock 密码 |
+| `dynamic_max_routes` | 6 | 登录后遍历的同源路由/链接数量上限，用于激发更多 XHR；0 表示不遍历 |
 | `max_chunk_depth` | 2 | 懒加载 chunk 递归下载深度 |
 | `max_js_size_kb` | 20480 | 单个 JS 体积上限（KB），超出跳过 |
 | `max_inline_js` | 60 | 单页最多处理的内联 `<script>` 块数 |
@@ -409,7 +415,9 @@ output/
 
 ### summary.csv（目标汇总）
 
-`目标, 打包类型, 外链JS数, 内联JS数, chunk数, 静态接口数, 是否动态抓包(yes/no), 动态接口数, 接口总数, 敏感信息数, 错误信息`
+`目标, 打包类型, 外链JS数, 内联JS数, chunk数, 静态接口数, 是否动态抓包(yes/no), 动态接口数, 接口总数, 动态baseURL, 敏感信息数, 错误信息`
+
+> `动态baseURL` 为动态抓包实证推导出的业务基地址（如 `http://host/index.php`），为空表示未启用动态或未能推导。
 
 ### sensitive_report.csv（敏感信息泄露）
 
@@ -508,9 +516,44 @@ output/
 | `"/api-_admin".replace(/-_/g,"/")` | `replace` 还原 |
 | `env==="prod"?"/api/prod":"/api/dev"` | 静态三元求值 |
 | `(function(x,y){return x+y})("/api/","admin")` | IIFE 求值 |
+| `et=()=>location.origin+"/index.php"; tt=et()` | 命名立即调用还原 |
+| `window.location.origin+"/api"` | `{{ORIGIN}}/api`，按访问域名补全为真实地址 |
+| `location.protocol+"//"+location.hostname+":8080/api"` | 协议/主机占位符组合还原 |
+| `location.pathname+"/api"` | `{{PATHNAME}}/api`，按页面真实路径补全 |
+| `import.meta.env.BASE_URL+"api"` | `{{BASEPATH}}api`，按页面部署目录补全（Vite） |
+| `__INJECTED_PUBLIC_PATH_BY_QIANKUN__+"/svc"` | 按页面部署目录补全（qiankun / webpack publicPath） |
 | `POOL.url="/api/x"; get(POOL.url)` | 运行时常量池还原 |
 
 变量引用支持**多层间接**（`a->b->c`）与**词法作用域绑定解析**，压缩后同名变量不会跨模块互相污染。
+
+### base 归一化与多后端分流
+
+同一站点常同时存在多个后端（`api.a.com` 前端接口、`admin.a.com` 管理接口）和多套 base 写法，归一化时按以下规则处理：
+
+| 场景 | 处理方式 |
+|------|---------|
+| 多个 base 域名 | 接口路径的前缀/首段与某个 base 匹配即归属该后端，例如 `/admin/...` → `https://admin.a.com`，其余回落打分最优域名 |
+| 接口路径自带前缀 | `/admin-api/system/user` + base `/api` 不再叠成 `/api/admin-api/...` |
+| 长短前缀冲突 | `/api/user` + `[/api/v2, /api]` 取 `/api`（最短匹配），`/api/v2/user` 才命中 `/api/v2` |
+| 前缀重叠 | 自动去重合并：`/api` + `/user` → `/api/user`，`/api/v2` + `/v2/user` → `/api/v2/user` |
+| 相对/点号 base | `api`、`./api`、`../api` 按页面所在目录归一化为绝对地址 |
+| base 带查询串 | `https://api.a.com?token=1` 先剥离 query 再拼接 |
+| 同 host 不同端口 | `:9090` 与 `:8080` 视为不同后端，不会被判成"页面自身域名"而降权 |
+| 子目录部署 | 页面在 `/app/`、JS 只写 `/api/user` 且无 baseURL 时，兜底补成 `/app/api/user`（history 路由不误判） |
+
+
+### location.* 动态域名 / index.php 伪静态前缀
+
+大量老系统和 SPA 用运行时域名拼 baseURL，静态分析拿不到域名，但能拿到**拼接结构**。工具会保留 `{{ORIGIN}}`/`{{HOST}}`/`{{PROTOCOL}}` 占位符，扫描时按目标真实地址补全：
+
+```js
+et = () => { let r = window.location.origin;
+  return r.split(":")[2] == "3000" ? "http://192.168.0.4/GameServer/Gm/index.php" : r + "/index.php" }
+tt = et();  new Ye({ baseURL: tt })
+```
+
+- 条件判断依赖运行时端口、无法静态确定时，**优先取依赖当前页面域名的分支**，而不是源码里残留的内网开发地址
+- 于是 `/User/Login` 会被正确还原为 `http://34.92.215.130:8002/index.php/User/Login`，`index.php` 作为业务前缀被保留
 
 ### 支持的 HTTP 客户端
 
@@ -568,9 +611,10 @@ output/
 
 ## 12. 已知限制
 
-- 静态解析无法还原：运行时函数返回值、后端下发的地址、加密后再解密的路径。此时若静态结果为 0 会自动切换动态抓包，不会报错。
-- 只要静态有任意结果就不会触发动态抓包。若想强制补充动态结果，需要后续自行调整逻辑。
-- 动态抓包仅监听 `fetch`/`xhr`，并过滤 js/css/图片/字体等静态资源。
+- 静态解析无法还原：运行时函数返回值、后端下发的地址、加密后再解密的路径。此时会自动切换动态抓包，不会报错。
+- 动态抓包的触发条件（任一满足）：静态结果为 0、静态接口全落内网/本地地址、静态接口域名与页面不一致、JS 里未解析出任何 baseURL、baseURL 只有裸 origin 且抽样接口探活全部 404。
+- 动态阶段会自动识别 `input[type=password]` 登录表单，用 mock 账号密码提交（不读取真实凭据），从而捕获真实登录接口并反推业务前缀（如 `/index.php`），再回填修正静态结果。
+- 动态抓包监听 `fetch`/`xhr` 及非 GET 的表单提交，并过滤 js/css/图片/字体等静态资源；同时通过 `evaluateOnNewDocument` hook `fetch`/`XMLHttpRequest`，覆盖被中止或前端拦截的请求。
 - 为安全起见，webpack chunk 地址函数在沙箱中求值前会经过白名单检查，只允许纯字符串拼接。
 - Mock 数据为 JSON 格式（`Content-Type: application/json`），不支持 `application/x-www-form-urlencoded` 或 `multipart/form-data`。
 - 敏感信息检测基于静态规则 + 多特征置信度打分，已通过阈值分层降噪；命中结果仍建议结合上下文人工确认。

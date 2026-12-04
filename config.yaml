@@ -17,6 +17,15 @@ puppeteer_wait_ms: 3000
 # 留空表示不执行点击，例如: "#login-btn" 或 ".btn-login"
 login_button_selector: ""
 
+# 动态阶段自动识别登录表单（input[type=password]），用下方 mock 账号密码填写并提交，
+# 从而捕获真实登录接口、反推后端业务前缀（如 /index.php），再回头修正静态解析的 baseURL
+dynamic_auto_login: true
+# 自动登录使用的 mock 账号密码（不读取真实凭据，仅用于触发表单提交）
+dynamic_mock_user: "test"
+dynamic_mock_pass: "test123"
+# 登录后遍历的同源路由/链接数量上限，用于激发更多 XHR（0 表示不遍历）
+dynamic_max_routes: 6
+
 # 静态解析中懒加载chunk/异步bundle的最大递归下载深度，避免无限递归
 max_chunk_depth: 2
 

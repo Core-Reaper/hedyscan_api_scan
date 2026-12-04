@@ -38,6 +38,10 @@ DEFAULT_CONFIG = {
     "enable_dynamic": True,
     "puppeteer_wait_ms": 3000,
     "login_button_selector": "",
+    "dynamic_auto_login": True,           # 动态阶段自动识别登录表单并用 mock 值提交，反推业务baseURL
+    "dynamic_mock_user": "test",          # 自动登录使用的 mock 账号（不读取真实凭据）
+    "dynamic_mock_pass": "test123",       # 自动登录使用的 mock 密码
+    "dynamic_max_routes": 6,              # 登录后遍历的同源路由/链接数量上限，用于激发更多XHR
     "max_chunk_depth": 2,
     "max_js_size_kb": 20480,              # 单个JS体积上限(KB)，超出则跳过，避免超大bundle拖垮内存
     "max_inline_js": 60,                  # 单页最多处理的内联<script>块数
@@ -461,25 +465,31 @@ def load_targets(path):
 # ---------------------------------------------------------------- 网络请求
 def http_get(url, cfg):
     """GET并返回文本，失败返回 (None, error_msg)。成功返回 (text, ctype)。"""
-    try:
-        log("      [debug] 请求URL: %s" % url[:200])
-        with _sem:
-            r = requests.get(
-                url, timeout=cfg["request_timeout"], verify=False,
-                headers={"User-Agent": cfg["user_agent"]}, allow_redirects=True,
-            )
-        if r.status_code != 200:
-            return None, "HTTP %d" % r.status_code
-        ctype = r.headers.get("Content-Type", "").lower()
-        raw = r.content
-        text = raw.decode(r.encoding if (r.encoding and "charset" in ctype) else "utf-8", errors="replace")
-        return text, ctype
-    except requests.exceptions.Timeout:
-        return None, "请求超时(%ds)" % cfg["request_timeout"]
-    except requests.exceptions.ConnectionError as e:
-        return None, "连接失败: %s" % str(e)[:100]
-    except Exception as e:
-        return None, "异常: %s" % str(e)[:100]
+    last_err = None
+    for attempt in range(2):
+        try:
+            log("      [debug] 请求URL: %s" % url[:200])
+            with _sem:
+                r = requests.get(
+                    url, timeout=cfg["request_timeout"], verify=False,
+                    headers={"User-Agent": cfg["user_agent"]}, allow_redirects=True,
+                )
+            if r.status_code != 200:
+                return None, "HTTP %d" % r.status_code
+            ctype = r.headers.get("Content-Type", "").lower()
+            raw = r.content
+            text = raw.decode(r.encoding if (r.encoding and "charset" in ctype) else "utf-8", errors="replace")
+            return text, ctype
+        except requests.exceptions.Timeout:
+            last_err = "请求超时(%ds)" % cfg["request_timeout"]
+        except requests.exceptions.ConnectionError as e:
+            last_err = "连接失败: %s" % str(e)[:100]
+            return None, last_err
+        except Exception as e:
+            return None, "异常: %s" % str(e)[:100]
+        if attempt == 0:
+            log("      [~] %s，重试一次" % last_err)
+    return None, last_err
 
 
 # ---------------------------------------------------------------- 页面解析
@@ -569,6 +579,12 @@ STATIC_EXT = re.compile(
     r"html?|vue|wasm|pdf|less|scss|ts|tsx|jsx)([?#].*)?$", re.I)
 MIME_PREFIX = re.compile(
     r"^/?(application|text|image|audio|video|multipart|font|message)/[A-Za-z0-9.+\-]+(;.*)?$", re.I)
+# 内网/本地开发地址（IPv4私有段 + localhost）
+PRIVATE_HOST = re.compile(r"^(?:10\.|127\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)")
+# webpack / qiankun 在运行时注入的 publicPath 占位变量：静态求值后会残留成字面量前缀，
+# 归一化时剥掉，避免拼出 "__INJECTED_PUBLIC_PATH_BY_QIANKUN__/api/user" 这类假地址。
+RUNTIME_PREFIX = re.compile(
+    r"^(?:__INJECTED_PUBLIC_PATH_BY_QIANKUN__|__webpack_public_path__|__webpack_require__\.p)(?=/|$)")
 ABS_URL = re.compile(r"^https?://[A-Za-z0-9._\-\[\]:@]+(:\d+)?(/[^\s]*)?$", re.I)
 PROTO_REL = re.compile(r"^//[A-Za-z0-9\-]+(\.[A-Za-z0-9\-]+)+(:\d+)?/[^\s]*$")
 ABS_PATH = re.compile(r"^/[A-Za-z0-9_\-.~%!$&'()*+,;=:@/{}\[\]?#]*$")
@@ -605,11 +621,36 @@ THIRD_PARTY_HOST = re.compile(
 #   /uploads/、/uploadfiles/、/uploaded/  -> 过滤
 #   /api/upload、/api/uploads（无尾斜杠）-> 保留（动作/列表型业务端点）
 UPLOAD_DIR = re.compile(r"/(?:uploads|uploadfiles|uploaded)/", re.I)
+# 富文本编辑器（TinyMCE/UEditor 等）的运行时资源根目录。
+# 源码里写作 baseURL+"/skins/content"、"/langs/"+code+".js" 等，是皮肤/语言/图标/主题静态资源，
+# 不是业务接口；这些目录名几乎不会出现在真实 API 路径中。
+ASSET_DIR = re.compile(
+    r"/(?:skins|langs|themes|icons|emojis|template)(?:/|$)|/content\.(?:min\.)?(?:css|js|inline)$|"
+    r"/plugins?/[A-Za-z0-9_\-]+/(?:plugin|langs|skins)", re.I)
+# 编辑器资源根 / i18n 文案里出现的"裸单段路径"（TinyMCE 拼 baseURL+"/theme"、"/plugin"、"/content"，
+# 以及 ElementPlus 的 pagesize:"/page"）。整条路径只有这一层、没有后续业务段，才判定为资源而非接口；
+# 带子路径（/api/theme/list）不受影响。
+BARE_ASSET_PATH = re.compile(
+    r"^/(?:theme|themes|plugin|plugins|content|content\.inline|langs|skins|icons|emojis|"
+    r"template|templates|page|pages)$", re.I)
 
 
 def is_api_candidate(s):
     """判断字符串是否像接口URL/路径（静态规则，宽松召回）。"""
     s = s.strip()
+    s = RUNTIME_PREFIX.sub("", s)
+    # JS 里用 location.* 拼出的地址带占位符，先填成假域名再做形态判断
+    if "{{" in s:
+        filled = _fill_loc_tokens(s, "http://h.example")
+        # PATHNAME/BASEPATH 这类"路径基"占位符在根路径下会拼出 "//api"，退化为纯路径再判断
+        if filled.startswith("//"):
+            filled = _LOC_TOKENS.sub("", s)
+            if not filled.startswith("/"):
+                filled = "/" + filled
+        # 纯 location.origin（无路径）不是接口，只是页面源本身
+        if re.match(r"^(?:https?://[^/]+)?/*$", filled.strip()):
+            return False
+        s = filled
     if len(s) < 2 or len(s) > 300:
         return False
     if re.search(r"[\s<>\\^|`\"]|\$\{|\{\{|\$\d", s) or "*" in s:
@@ -619,16 +660,29 @@ def is_api_candidate(s):
     if MIME_PREFIX.match(s) or "node_modules" in s:
         return False
     path_part = s.split("?")[0].split("#")[0]
+    # 路径里若出现成对的 JS 代码碎片（如 /]}}}})、/,Ge=/），是正则兜底从压缩代码里截出的噪声。
+    # 允许 REST 占位符 {id}，其余括号/逗号一律视为非法路径字符。
+    if re.search(r"[)\]},]", re.sub(r"\{[^{}]{0,40}\}", "", path_part)):
+        return False
     if STATIC_EXT.search(path_part):
         return False
     if UPLOAD_DIR.search(path_part):  # 上传/资源目录，非业务接口
+        return False
+    if ASSET_DIR.search(path_part):   # 编辑器皮肤/语言/图标等静态资源目录，非业务接口
+        return False
+    if BARE_ASSET_PATH.match(path_part):  # 编辑器资源/i18n 文案里的裸单段路径，非业务接口
         return False
     if ABS_URL.match(s):
         if NOISE_HOST.match(s) or THIRD_PARTY_HOST.match(s):
             return False
         if NAMESPACE_URI.match(s) or NAMESPACE_PATH.match(s):  # XML命名空间/schema URI，非接口
             return False
-        host = urlparse(s).netloc.split(":")[0]
+        parsed = urlparse(s)
+        # 只有域名、没有路径也没有查询串：多为文档地址/站点根（如 https://axios-http.com、http://gm.ng.com/），
+        # 不构成可测试的接口，直接丢弃
+        if parsed.path in ("", "/") and not parsed.query:
+            return False
+        host = parsed.netloc.split(":")[0]
         # 丢弃不合法/不完整的host（如 "www."、"www"、无点单段主机名）
         if not host or "." not in host or host.endswith(".") or re.search(r"\.\.|^\.", host):
             return False
@@ -646,62 +700,146 @@ def is_api_candidate(s):
     return bool(REL_API.match(s))
 
 
+def _page_origin(page_url):
+    """页面源：scheme://host[:port]。"""
+    p = urlparse(page_url)
+    return "%s://%s" % (p.scheme or "http", p.netloc)
+
+
+# JS 侧无法静态得知运行时取值时留下的占位符（window.location.* / import.meta.env.BASE_URL 等）
+_LOC_TOKENS = re.compile(r"\{\{(ORIGIN|PROTOCOL|HOST|HOSTNAME|PATHNAME|BASEPATH)\}\}")
+
+
+def _page_dir(p, trailing=False):
+    """页面所在目录（默认无尾斜杠）：/app/ -> /app，/app/index.html -> /app，/ -> ''。"""
+    path = p.path or "/"
+    if path.endswith("/"):
+        d = path.rstrip("/")
+    else:
+        last = path.rsplit("/", 1)[-1]
+        d = path.rsplit("/", 1)[0] if "." in last else path
+    if trailing:
+        return (d or "") + "/"
+    return d
+
+
+def _fill_loc_tokens(s, page_url):
+    """把 location.* / BASE_URL 占位符替换为当前页面真实取值。"""
+    if "{{" not in s:
+        return s
+    p = urlparse(page_url)
+    vals = {
+        "ORIGIN": _page_origin(page_url),
+        "PROTOCOL": (p.scheme or "http") + ":",
+        "HOST": p.netloc,
+        "HOSTNAME": p.hostname or "",
+        "PATHNAME": p.path or "/",
+        # Vite 的 BASE_URL 语义带尾斜杠，保持一致，便于 "BASE_URL + 'api'" 直接拼接
+        "BASEPATH": _page_dir(p, trailing=True),
+    }
+    return _LOC_TOKENS.sub(lambda m: vals[m.group(1)], s)
+
+
+# 归一化 base 时：这些首段已经是"业务前缀"形态（api / admin-api / gateway ...），
+# 说明接口路径自带前缀，不应再叠加 base 的前缀。裸版本号（v2）不算，它常需与 base 的 /api 合并。
+_PREFIX_LIKE_SEG = re.compile(
+    r"^(?:[a-z0-9]+[-_])?api(?:[-_]?v?\d+)?(?:[-_].*)?$|^(?:rest|graphql|rpc|openapi|gateway|backend|ajax)$", re.I)
+
+
+def _norm_base_entry(b, page_url, is_trusted, is_origin_base, page_scheme):
+    """把一个 base 候选拆成 (origin|None, prefix, trusted, from_origin)。
+    支持：绝对URL、协议相对 //host、/path、相对路径 api / ./api / ../api；剥离 query/fragment。
+    """
+    b = RUNTIME_PREFIX.sub("", b.strip())
+    b = _fill_loc_tokens(b, page_url).strip()
+    if not b:
+        return None
+    base_path = page_url.split("#")[0]
+    if b.startswith("//"):                              # 协议相对 -> 补 scheme
+        b = page_scheme + ":" + b
+    elif not re.match(r"^https?://", b, re.I) and not b.startswith("/"):
+        # 相对 base（api、./api、../api）：按"页面所在目录"解析，而非把页面路径当目录
+        p = urlparse(base_path)
+        pdir = p.path.rsplit("/", 1)[0] if p.path and not p.path.endswith("/") else (p.path or "").rstrip("/")
+        b = urljoin("%s://%s%s/" % (p.scheme or "http", p.netloc, pdir or "/"), b)
+    b = b.split("#")[0].split("?")[0].rstrip("/")       # 剥离 query/fragment 与尾斜杠
+    m = re.match(r"^(https?://[^/]+)(/.*)?$", b, re.I)
+    if m:
+        return (m.group(1), (m.group(2) or ""), is_trusted, is_origin_base)
+    if b.startswith("/"):
+        return (None, b, is_trusted, is_origin_base)
+    return None
+
+
 def normalize_api(s, page_url, base_urls=None, trusted_urls=None):
     """将相对路径/完整URL统一为绝对URL。
     base_urls:    从JS中检测到的接口基地址（含启发式猜测）。
     trusted_urls: 来自显式配置键名/环境变量的高可信 baseURL，评分时加成。
-    选择策略：优先"与页面域名不同"的后端域名；页面自身域名仅作兜底。
+    选择策略：
+      1) 接口路径与某个 base 的前缀匹配（/api/user 命中 base /api）时，用该 base 的 origin 且不再叠前缀；
+      2) 多个 origin 时按"命中前缀 > 全局打分最优"分流，支持前后端/管理端多域名并存；
+      3) 无匹配时回退打分最优的 base，且当接口路径自带业务前缀（/admin-api/...）时不重复叠加。
+    特殊占位符 {{ORIGIN}} / {{BASEPATH}}：JS 里用 window.location.origin、import.meta.env.BASE_URL
+    拼出的 baseURL（如 origin+"/index.php"），代表"跟随当前访问域名"。
     """
-    s = s.strip()
+    s = RUNTIME_PREFIX.sub("", s.strip())
+    s = _fill_loc_tokens(s, page_url)
     if s.startswith("//"):
         return urlparse(page_url).scheme + ":" + s
     if re.match(r"^https?://", s, re.I):
         return s
+    # 占位符以尾斜杠结尾（BASE_URL="/app/"）时与路径拼接会出现 "//"：折叠为单个斜杠
+    if s.startswith("/"):
+        s = re.sub(r"/{2,}", "/", s)
 
     # 页面协议，用于把协议相对 base（//host）补全为绝对URL
     page_scheme = urlparse(page_url).scheme or "https"
 
-    # 解析候选 base：拆成 (origin, path_prefix)。path-only 形式的 base 记为 origin=None
-    entries = []          # [(origin_or_None, prefix)]
+    # 解析候选 base：(origin|None, path_prefix, is_trusted, from_origin)
+    entries = []
+    trusted_set = set(map(str.strip, trusted_urls or []))
     for base in list(base_urls or []) + [u for u in (trusted_urls or []) if u not in (base_urls or [])]:
-        b = base.strip()
-        if b.startswith("//"):                       # 协议相对：//host[/path] -> scheme://host[/path]
-            b = page_scheme + ":" + b
-        m = re.match(r"^(https?://[^/]+)(/.*)?$", b, re.I)
-        if m:
-            entries.append((m.group(1), (m.group(2) or "").rstrip("/")))
-        elif b.startswith("/"):
-            entries.append((None, b.rstrip("/")))
+        raw = base.strip()
+        ent = _norm_base_entry(raw, page_url, raw in trusted_set, "{{" in raw, page_scheme)
+        if ent and ent not in entries:
+            entries.append(ent)
 
     origins = []
-    for o, _ in entries:
+    for o, _, _, _ in entries:
         if o and o not in origins:
             origins.append(o)
 
+    path = s if s.startswith("/") else "/" + s
+
     if origins:
-        page_host = urlparse(page_url).netloc.lower().split(":")[0]
+        # 端口必须参与比较：host:9090 与 host:8080 是两个不同的后端
+        page_netloc = urlparse(page_url).netloc.lower()
+        page_host = urlparse(page_url).hostname or ""
         page_root = _registrable(page_host)
-        trusted_origins = set()
-        for u in (trusted_urls or []):
-            t = u.strip()
-            if t.startswith("//"):
-                t = page_scheme + ":" + t
-            m = re.match(r"^https?://[^/]+", t, re.I)
-            if m:
-                trusted_origins.add(m.group(0))
+        trusted_origins = {o for o, _, t, _ in entries if t and o}
+        origin_base_origins = {o for o, _, _, f in entries if f and o}
 
         def _score(origin):
-            host = urlparse(origin).netloc.lower().split(":")[0]
-            # 页面自身域名：严重降权，只要有别的候选就不该选它
-            if host == page_host:
-                return -1000
+            netloc = urlparse(origin).netloc.lower()
+            host = urlparse(origin).hostname or ""
             score = 0
-            if origin in trusted_origins:
+            is_trusted = origin in trusted_origins
+            if origin in origin_base_origins:
+                score += 120
+            # 页面自身源（含端口）：严重降权，只要有别的候选就不该选它；
+            # 但"显式可信"（配置项 / 动态抓包实证）的 base 即便落在页面域名上也要放行，
+            # 例如 index.php 伪静态前缀就与页面同域。
+            elif netloc == page_netloc and not is_trusted:
+                return -1000
+            if is_trusted:
                 score += 200
             # 静态资源/CDN域名：几乎不可能是API基地址
             if re.search(r"(^|\.)(cdn|static|assets?|img|image|images|oss|cos|s3|unpkg|jsdelivr|bootcdn|alicdn|qiniu|cloudfront)\b", host, re.I):
                 score -= 100
-            # 同主域名（如 a.comsaw.com -> msadminapi.comsaw.com）：最可能是真实后端
+            # 内网/本地开发地址：线上扫描几乎不会是真实后端，降权
+            if PRIVATE_HOST.match(host) and not PRIVATE_HOST.match(page_host):
+                score -= 60
+            # 同主域名（如 a.comsaw.com -> msadminwsapi.comsaw.com）：最可能是真实后端
             if page_root and _registrable(host) == page_root:
                 score += 60
             else:
@@ -711,23 +849,95 @@ def normalize_api(s, page_url, base_urls=None, trusted_urls=None):
                 score += 30
             return score
 
-        origin = sorted(origins, key=lambda o: (_score(o), -len(urlparse(o).netloc)), reverse=True)[0]
+        def _pfx_match(prefix):
+            return bool(prefix) and (path == prefix or path.startswith(prefix + "/"))
 
-        # 路径前缀：优先取同一origin下最长的前缀；否则用 path-only 形式的base前缀
-        prefixes = [p for o, p in entries if o == origin and p]
+        # 1) 前缀匹配：接口路径已含某个 base 前缀 -> 直接用该 base，不再叠加前缀。
+        #    取"最短的匹配前缀"，避免 /api/user 被更长前缀解析到错误后端。
+        matched = [e for e in entries if e[0] and _pfx_match(e[1])]
+        if matched:
+            prefix = min((e[1] for e in matched), key=len)
+            cands = [e for e in matched if e[1] == prefix]
+            origin = sorted({e[0] for e in cands}, key=lambda o: (_score(o), -len(urlparse(o).netloc)), reverse=True)[0]
+            return origin + path
+
+        # 2) 无前缀匹配：先按"base 前缀首段 == 接口首段"分流（/admin/... 归 admin 后端），
+        #    再按"接口首段 == 候选 origin 的 host 标签"分流（/admin/... -> admin.a.com），
+        #    都不命中才回退全局打分最优的 origin。支持前后端/管理端多域名并存。
+        seg = path.strip("/").split("/")[0].lower()
+        seg_wo_api = re.sub(r"[-_]?api$", "", seg)
+        origin = None
+        if seg:
+            first_seg_entries = [
+                o for o, p, _, _ in entries
+                if o and p and [x for x in p.split("/") if x][:1] == [seg]]
+            if first_seg_entries:
+                origin = max(first_seg_entries, key=_score)
+        if origin is None and seg:
+            label_hit = None
+            for o in origins:
+                labels = set(re.split(r"[.\-]", urlparse(o).hostname or ""))
+                if seg in labels or (seg_wo_api and seg_wo_api in labels):
+                    if label_hit is None or _score(o) > _score(label_hit):
+                        label_hit = o
+            origin = label_hit
+        if origin is None:
+            origin = sorted(origins, key=lambda o: (_score(o), -len(urlparse(o).netloc)), reverse=True)[0]
+
+        # 3) 同 origin 下取最短前缀（多个版本化 base 时选最保守的，避免 /api/v2/user 误拼）
+        prefixes = [p for o, p, _, _ in entries if o == origin and p]
         if not prefixes:
-            prefixes = [p for o, p in entries if o is None and p]
-        prefix = max(prefixes, key=len) if prefixes else ""
+            prefixes = [p for o, p, _, _ in entries if o is None and p]
+        prefix = min(prefixes, key=len) if prefixes else ""
+        if not prefix:
+            return origin + path
 
-        path = s if s.startswith("/") else "/" + s
-        # 避免重复前缀：base ".../api" + path "/api/x" 不应拼成 ".../api/api/x"
-        if prefix and (path == prefix or path.startswith(prefix + "/")):
-            prefix = ""
-        return origin + prefix + path
+        # base 前缀与接口路径做"尾部/头部"重叠合并：
+        #   /api + /user/list      -> /api/user/list
+        #   /api/v2 + /v2/user     -> /api/v2/user
+        psegs = [x for x in prefix.split("/") if x]
+        ssegs = [x for x in path.split("/") if x]
+        overlap = 0
+        for k in range(min(len(psegs), len(ssegs)), 0, -1):
+            if psegs[-k:] == ssegs[:k]:
+                overlap = k
+                break
+        # 路径自带另一套业务前缀（/admin-api/x）且与 base 前缀无重叠时，不再叠加 base 前缀。
+        # 仅当 base 本身已是前缀型（/api、/api/v2）才跳过；子目录部署（/app、/index.php）仍需叠加。
+        if overlap == 0 and _PREFIX_LIKE_SEG.match(seg) and any(_PREFIX_LIKE_SEG.match(x) for x in psegs):
+            return origin + path
+        merged = psegs[:len(psegs) - overlap] + ssegs
+        return origin + "/" + "/".join(merged)
 
+    # 无任何 origin 候选（JS 里没有 baseURL 或只有 path-only base）时的兜底：
+    #   - 有 path-only base（baseURL:"/api"）：视为当前站点根路径下的前缀，直接叠加；
+    #   - 否则页面明确部署在子目录时，用页面目录作为弱前缀（/app/#/login + /api/user -> /app/api/user）。
+    # 页面目录仅在"hash 路由 / 目录式 / 静态文件"时推断，避免把 history 路由（/user/list）误当目录。
     p = urlparse(page_url)
     if s.startswith("/"):
-        return "%s://%s%s" % (p.scheme, p.netloc, s)
+        path_only = [x for o, x, _, _ in entries if o is None and x]
+        if path_only:
+            path = s
+            psegs = [x for x in min(path_only, key=len).split("/") if x]
+            ssegs = [x for x in path.split("/") if x]
+            overlap = 0
+            for k in range(min(len(psegs), len(ssegs)), 0, -1):
+                if psegs[-k:] == ssegs[:k]:
+                    overlap = k
+                    break
+            if overlap:
+                s = "/" + "/".join(psegs[:len(psegs) - overlap] + ssegs)
+            elif _PREFIX_LIKE_SEG.match(ssegs[0] if ssegs else "") and any(_PREFIX_LIKE_SEG.match(x) for x in psegs):
+                pass                                   # 自带业务前缀，不重复叠加
+            else:
+                s = "/" + "/".join(psegs) + s
+        pdir = ""
+        if "#" in page_url or (p.path or "/").endswith("/") or "." in (p.path or "").rsplit("/", 1)[-1]:
+            pdir = _page_dir(p)
+        # 路径本身已带页面目录（{{BASEPATH}}/api 已展开为 /app/api）：不重复叠加
+        if pdir and (s == pdir or s.startswith(pdir + "/")):
+            pdir = ""
+        return "%s://%s%s%s" % (p.scheme or "http", p.netloc, pdir, s)
     return urljoin(page_url, s)
 
 
@@ -873,6 +1083,62 @@ def process_js(name, code, js_url, page_url, cfg):
 
 
 # ---------------------------------------------------------------- 静态扫描
+def resolve_raw_apis(raw_apis, page_url, base_urls, trusted_urls,
+                     route_paths=None, method_urls=None):
+    """把原始接口路径统一解析为绝对URL，并做前端路由过滤 / baseURL 自剔除 / 内网残留地址剔除。"""
+    raw_apis = list(raw_apis)
+    route_paths = route_paths or set()
+    method_urls = method_urls or set()
+
+    # 全局过滤前端路由路径：仅当该路径从未出现在任何HTTP调用中(method_urls)时才剔除，
+    # 避免误删与路由同名的真实接口。route_paths 来自各JS的 Vue Router path/redirect 定义。
+    if route_paths:
+        before = len(raw_apis)
+        raw_apis = [a for a in raw_apis
+                    if a[0] not in route_paths or a[0] in method_urls]
+        removed = before - len(raw_apis)
+        if removed:
+            log("  [~] 过滤前端路由路径: %d 条" % removed)
+
+    # baseURL 本身不是接口：JS 里 baseURL 常量常以普通字符串出现，会被当成路径收集，
+    # 归一化后与某个候选 base 完全相同时剔除（如 http://host/index.php、
+    # http://192.168.0.4/GameServer/Gm/index.php 这类开发残留地址）。
+    resolved_bases = set()
+    for bu in list(base_urls) + list(trusted_urls):
+        try:
+            resolved_bases.add(normalize_api(bu, page_url, base_urls, trusted_urls).rstrip("/"))
+        except Exception:
+            continue
+    resolved_bases.discard("")
+
+    page_host_now = (urlparse(page_url).hostname or "").lower()
+    results = []
+    for raw_path, src, method, body_info, from_js, bundle in raw_apis:
+        resolved_url = normalize_api(raw_path, page_url, base_urls, trusted_urls)
+        if resolved_url.rstrip("/") in resolved_bases:
+            continue
+        # 源码里残留的内网/本地开发地址（如 http://192.168.0.4/GameServer/Gm/index.php）：
+        # 当目标本身不是内网时，这类地址扫不到也无意义，直接剔除
+        r_host = (urlparse(resolved_url).hostname or "").lower()
+        if r_host and r_host != page_host_now and PRIVATE_HOST.match(r_host) \
+                and not PRIVATE_HOST.match(page_host_now):
+            continue
+        results.append((method, resolved_url, src, from_js, bundle, body_info))
+    return results
+
+
+def _dedupe_api_rows(rows):
+    """同一 method+url 去重；AST 来源优先于正则兜底；已知方法覆盖同 URL 的 UNKNOWN。"""
+    merged = {}
+    for r in rows:
+        k = (r[0], r[1])
+        if k not in merged or (merged[k][2] == "regex_backup" and r[2] == "ast"):
+            merged[k] = r
+    known = {u for (m, u) in merged if m != "UNKNOWN"}
+    merged = {k: v for k, v in merged.items() if not (k[0] == "UNKNOWN" and k[1] in known)}
+    return list(merged.values())
+
+
 def static_scan(page_url, cfg, stats):
     """返回 [(method, url, source, from_js, bundle)]"""
     results = []
@@ -990,19 +1256,17 @@ def static_scan(page_url, cfg, stats):
     else:
         log("  [!] 未检测到任何 baseURL，使用页面 URL 作为基础")
 
-    # 全局过滤前端路由路径：仅当该路径从未出现在任何HTTP调用中(method_urls)时才剔除，
-    # 避免误删与路由同名的真实接口。route_paths 来自各JS的 Vue Router path/redirect 定义。
-    if all_route_paths:
-        before = len(raw_apis)
-        raw_apis = [a for a in raw_apis
-                    if a[0] not in all_route_paths or a[0] in all_method_urls]
-        removed = before - len(raw_apis)
-        if removed:
-            log("  [~] 过滤前端路由路径: %d 条" % removed)
+    # 缓存解析所需的中间态：上层拿到动态实证 baseURL 后可复用，无需重新爬取JS
+    stats["_raw_apis"] = raw_apis
+    stats["_base_urls"] = global_base_urls
+    stats["_trusted_urls"] = global_trusted
+    stats["_route_paths"] = all_route_paths
+    stats["_method_urls"] = all_method_urls
+    stats["_cfg"] = cfg
 
-    for raw_path, src, method, body_info, from_js, bundle in raw_apis:
-        resolved_url = normalize_api(raw_path, page_url, global_base_urls, global_trusted)
-        results.append((method, resolved_url, src, from_js, bundle, body_info))
+    # 全局过滤前端路由路径 + baseURL 自剔除 + 内网残留地址剔除
+    results = resolve_raw_apis(raw_apis, page_url, global_base_urls, global_trusted,
+                               all_route_paths, all_method_urls)
 
     # 输出域名归属统计，便于确认是否用了真实API域名
     if results:
@@ -1034,6 +1298,9 @@ def static_scan(page_url, cfg, stats):
 
 # ---------------------------------------------------------------- 动态抓包
 def dynamic_scan(page_url, cfg):
+    """动态抓包 + 主动触发登录，返回 (api_rows, cookies, base_urls)。
+    主动登录请求本身即可反推后端业务前缀（如 POST /index.php/User/Login -> http://host/index.php）。
+    """
     log("  [*] 启动动态抓包: %s" % page_url)
     payload = {
         "url": page_url,
@@ -1041,22 +1308,167 @@ def dynamic_scan(page_url, cfg):
         "timeout_ms": int(cfg["request_timeout"]) * 1000,
         "click_selector": cfg.get("login_button_selector") or "",
         "user_agent": cfg["user_agent"],
+        "auto_login": bool(cfg.get("dynamic_auto_login", True)),
+        "mock_user": cfg.get("dynamic_mock_user") or "test",
+        "mock_pass": cfg.get("dynamic_mock_pass") or "test123",
+        "max_routes": int(cfg.get("dynamic_max_routes", 6)),
     }
-    timeout = int(cfg["request_timeout"]) + 2 * int(payload["wait_ms"] / 1000 + 1) + 60
+    # 自动登录 + 路由遍历会显著拉长动态阶段耗时，超时预算相应放宽
+    timeout = int(cfg["request_timeout"]) * 2 + 3 * int(payload["wait_ms"] / 1000 + 1) + 90
     res = run_node(DYN_SCRIPT, json.dumps(payload).encode("utf-8"), timeout=timeout)
     if not res.get("ok"):
         log("  [!] 动态抓包异常 %s: %s" % (page_url, res.get("error")))
-        return []
+        return [], [], []
+
     reqs = res.get("requests", [])
+    cookies = res.get("cookies") or []
+    base_urls = derive_dynamic_bases(reqs, page_url, cfg)
+    if base_urls:
+        log("  [*] 动态推导 baseURL: %s" % ", ".join(base_urls[:5]))
+    if cookies:
+        log("  [*] 动态获取 Cookie: %d 个" % len(cookies))
+
+    rows = [(r["method"].upper(), r["url"], "dynamic_puppeteer", "", "dynamic", None)
+            for r in reqs
+            if not _is_static_url(r["url"])
+            and not THIRD_PARTY_HOST.match(r["url"]) and not NOISE_HOST.match(r["url"])]
     log("  [+] 动态抓包完成: 捕获请求 %d" % len(reqs))
-    return [(r["method"].upper(), r["url"], "dynamic_puppeteer", "", "dynamic", None) for r in reqs]
+    return rows, cookies, base_urls
+
+
+def _is_static_url(url):
+    p = urlparse(url)
+    return bool(STATIC_EXT.search(p.path or ""))
+
+
+# 登录类接口的末段特征，用于把它从"接口URL"降级为"baseURL 来源"
+_LOGIN_ENDPOINT = re.compile(
+    r"(?:^|/)(?:login|signin|sign-in|sign_in|auth|token|session|sso|passport|"
+    r"dologin|do_login|logincheck|checklogin|userlogin)(?:[./?]|$)", re.I)
+
+# 动态脚本/页面入口后缀（index.php、Default.aspx 等）
+_SCRIPT_EXT = re.compile(r"\.(?:php|aspx?|jsp|do|action|ashx|cgi)$", re.I)
+
+
+# REST 风格里常见的"认证分组"目录名，登录接口前缀推导时应一并剔除
+_AUTH_GROUP = re.compile(
+    r"^(?:auth|authenticate|authentication|user|users|account|accounts|member|members|"
+    r"session|sessions|passport|sso|login|signin|admin|sys|system|portal)$", re.I)
+
+
+def _login_base_prefix(segs):
+    """从登录接口的路径段推导业务前缀（不含登录endpoint本身）。
+    /index.php/User/Login  -> /index.php          （入口脚本 index.php 属于业务前缀，User 是框架路由）
+    /admin-api/auth/login  -> /admin-api          （auth 是认证分组，一并剔除）
+    /api/v1/login          -> /api/v1
+    /User/Login            -> ""                   （无入口脚本、无API风格前缀，base 即 origin）
+    """
+    if len(segs) <= 1:
+        return ""
+    body = segs[:-1]
+    # 入口脚本（index.php / Default.aspx 等）之后的是路由，它本身及之前属于业务前缀
+    for i, seg in enumerate(body):
+        if _SCRIPT_EXT.search(seg):
+            return "/" + "/".join(body[:i + 1])
+    # 无入口脚本：剔除末段认证分组名（如 /admin-api/auth/login 中的 auth）
+    if len(body) >= 2 and _AUTH_GROUP.match(body[-1]):
+        body = body[:-1]
+    # 只剩控制器层级（如 /User/Login 的 User）且不像 API 前缀时，不臆造前缀
+    if len(body) == 1 and not re.search(r"api|rest|gateway|service|v\d", body[0], re.I):
+        return ""
+    return "/" + "/".join(body)
+
+
+def derive_dynamic_bases(reqs, page_url, cfg=None):
+    """从动态捕获的绝对请求URL反推 baseURL（第三层：候选打分 + 探活校验）。
+
+    核心思想：登录接口的完整URL = baseURL + 登录endpoint。
+      POST http://host/index.php/User/Login  -> baseURL = http://host/index.php
+      POST http://host/admin-api/auth/login  -> baseURL = http://host/admin-api
+    加权规则：登录接口反推(100) > 同origin最长公共路径段前缀(60) > 纯origin(20)。
+    探活校验：候选所在 origin 完全不可达（连接失败/超时）时直接丢弃。
+    """
+    origin_paths = {}  # origin -> [[seg, seg, ...], ...]
+    login_origins = set()
+    cands = {}         # base -> weight
+
+    def add(base, weight):
+        base = base.rstrip("/")
+        if not base or not re.match(r"^https?://[^/]+", base, re.I):
+            return
+        # 第三方统计/CDN/文档站点的请求不是业务接口，不能拿来当 baseURL
+        if THIRD_PARTY_HOST.match(base) or NOISE_HOST.match(base):
+            return
+        cands[base] = max(cands.get(base, 0), weight)
+
+    for r in reqs:
+        url = str(r.get("url") or "").split("#")[0]
+        m = re.match(r"^(https?://[^/]+)(/[^?]*)?", url, re.I)
+        if not m:
+            continue
+        origin = m.group(1)
+        path = m.group(2) or "/"
+        segs = [s for s in path.split("/") if s]
+        origin_paths.setdefault(origin, []).append(segs)
+
+        if not _LOGIN_ENDPOINT.search(path) or not segs:
+            continue
+        login_origins.add(origin)
+        add(origin + _login_base_prefix(segs), 100)
+
+    # 同 origin 下多个接口的最长公共"完整路径段"前缀（按段比较，避免字符级切出半截段）
+    for origin, seg_lists in origin_paths.items():
+        # 登录接口所在的 origin 是业务后端，其下接口前缀权重更高
+        weight = 80 if origin in login_origins else 60
+        if len(seg_lists) >= 2:
+            common = []
+            for group in zip(*seg_lists):
+                if len(set(group)) == 1:
+                    common.append(group[0])
+                else:
+                    break
+            if common:
+                add(origin + "/" + "/".join(common), weight)
+        add(origin, 20)
+
+    # 探活校验：完全不可达的 origin 直接剔除（只要有其他候选）
+    if cfg is not None and len(cands) > 1:
+        checked = {}
+        for base in cands:
+            origin = re.match(r"^(https?://[^/]+)", base, re.I).group(1)
+            if origin not in checked:
+                checked[origin] = _origin_reachable(origin, cfg)
+        alive = {b: w for b, w in cands.items() if checked.get(re.match(r"^(https?://[^/]+)", b, re.I).group(1), True)}
+        if alive:
+            cands = alive
+
+    page_host = (urlparse(page_url).hostname or "").lower()
+    page_root = _registrable(page_host)
+    ranked = sorted(
+        cands.items(),
+        key=lambda kv: (kv[1] + (15 if page_root and _registrable(urlparse(kv[0]).hostname or "") == page_root else 0),
+                        len(kv[0])),
+        reverse=True)
+    return [b for b, _ in ranked[:4]]
+
+
+def _origin_reachable(origin, cfg):
+    """探活：对 origin 发一次轻量 GET，有任何HTTP响应即视为可达；连接失败/超时视为不可达。"""
+    try:
+        with _sem:
+            requests.get(origin + "/", timeout=min(6, int(cfg["request_timeout"])),
+                         verify=False, allow_redirects=False,
+                         headers={"User-Agent": cfg["user_agent"]})
+        return True
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------- 单目标流程
 def scan_target(url, cfg):
     stats = {"target": url, "bundles": "", "external_js": 0, "inline_js": 0, "chunk_js": 0,
              "static_count": 0, "dynamic_count": 0, "dynamic_used": "no", "error": "",
-             "_secrets": []}
+             "_secrets": [], "_cookies": [], "dynamic_base": ""}
     rows = []
     log("[*] 扫描 %s" % url)
     try:
@@ -1065,36 +1477,108 @@ def scan_target(url, cfg):
         static_rows = []
         stats["error"] = "静态阶段异常: %s" % str(e)[:150]
 
-    # 去重：method+url；同一url若已有已知方法，丢弃其UNKNOWN重复项；ast来源优先于regex_backup
-    merged = {}
-    for r in static_rows:
-        k = (r[0], r[1])  # (method, url)
-        if k not in merged or (merged[k][2] == "regex_backup" and r[2] == "ast"):
-            merged[k] = r
-    known = {u for (m, u) in merged if m != "UNKNOWN"}
-    merged = {k: v for k, v in merged.items() if not (k[0] == "UNKNOWN" and k[1] in known)}
+    merged = {k: v for k, v in (((r[0], r[1]), r) for r in _dedupe_api_rows(static_rows))}
     rows.extend(merged.values())
     stats["static_count"] = len(merged)
 
-    # 静态0条 -> 自动降级动态
-    if stats["static_count"] == 0 and cfg.get("enable_dynamic", True):
+    # 是否需要动态兜底：静态为0、或静态结果里 baseURL 明显不可信（缺失/内网/与页面域名不一致）
+    need_dynamic, reason = _need_dynamic(static_rows, url, stats)
+    if need_dynamic and cfg.get("enable_dynamic", True):
         stats["dynamic_used"] = "yes"
-        log("  [~] 静态结果为0，启动动态抓包: %s" % url)
+        log("  [~] %s，启动动态抓包: %s" % (reason, url))
         try:
-            dyn = dynamic_scan(url, cfg)
+            dyn, cookies, dyn_bases = dynamic_scan(url, cfg)
         except Exception as e:
-            dyn = []
+            dyn, cookies, dyn_bases = [], [], []
             stats["error"] = (stats["error"] + "; " if stats["error"] else "") + "动态阶段异常: %s" % str(e)[:150]
-        seen = set(merged.keys())
+
+        stats["_cookies"] = cookies
+        if dyn_bases:
+            stats["dynamic_base"] = dyn_bases[0]
+        # 动态推导的 baseURL 作为最高可信候选，重新解析已缓存的静态接口（无需再爬JS），
+        # 修正源码里错误/缺失/内网的 baseURL（如 index.php 伪静态前缀）
+        if dyn_bases and stats.get("_raw_apis"):
+            try:
+                merged_trusted = list(dict.fromkeys(list(dyn_bases) + list(stats.get("_trusted_urls") or [])))
+                static_rows2 = resolve_raw_apis(
+                    stats["_raw_apis"], url, stats.get("_base_urls") or [], merged_trusted,
+                    stats.get("_route_paths") or set(), stats.get("_method_urls") or set())
+            except Exception as e:
+                static_rows2 = []
+                log("  [!] 动态baseURL重解析失败: %s" % str(e)[:120])
+            if static_rows2:
+                rows = _dedupe_api_rows(static_rows2)
+                stats["static_count"] = len(rows)
+                log("  [+] 动态 baseURL 重解析静态接口: %d 条" % len(rows))
+
+        seen = {(r[0], r[1]) for r in rows}
         for r in dyn:
             k = (r[0], r[1])
-            if k not in seen:
-                seen.add(k)
-                rows.append(r)
-                stats["dynamic_count"] += 1
+            if k in seen:
+                continue
+            # 动态抓到的是真实业务请求，直接采用；但纯静态资源/纯域名已在上层过滤
+            seen.add(k)
+            rows.append(r)
+            stats["dynamic_count"] += 1
 
     log("[+] 完成 %s 静态=%d 动态=%d" % (url, stats["static_count"], stats["dynamic_count"]))
     return stats, [(url,) + r for r in rows]
+
+
+def _need_dynamic(static_rows, page_url, stats=None):
+    """判断是否需要启动动态抓包取真值。返回 (是否需要, 原因)。"""
+    if not static_rows:
+        return True, "静态结果为0"
+    page_host = (urlparse(page_url).hostname or "").lower()
+    hosts = set()
+    for r in static_rows:
+        h = (urlparse(r[1]).hostname or "").lower()
+        if h:
+            hosts.add(h)
+    if not hosts:
+        return True, "静态结果无绝对域名"
+    # 解析出的接口大量落在内网/本地地址
+    if any(PRIVATE_HOST.match(h) and not PRIVATE_HOST.match(page_host) for h in hosts):
+        return True, "静态结果含内网/本地开发地址"
+    # 静态接口与页面不同域，且没有可信baseURL佐证 -> baseURL 可能没识别对
+    if all(h != page_host for h in hosts) and not any(
+            _registrable(h) == _registrable(page_host) for h in hosts):
+        return True, "静态接口域名与页面不一致"
+    # JS 里完全没有解析出任何 baseURL 候选：接口可能缺业务前缀（如 index.php），
+    # 只能靠动态抓包的真实请求反推
+    if stats is not None and not (stats.get("_base_urls") or stats.get("_trusted_urls")):
+        return True, "JS 未解析出 baseURL"
+    # baseURL 只有裸 origin、接口全部落在页面根路径：可能漏了伪静态业务前缀（如 index.php），
+    # 抽样探活接口，全部 404 说明前缀确实缺失
+    if stats is not None:
+        base_is_bare = all(
+            not urlparse(_fill_loc_tokens(b, page_url)).path.strip("/")
+            for b in (stats.get("_base_urls") or stats.get("_trusted_urls") or [""]))
+        if base_is_bare and _all_sample_404(static_rows, page_url, stats):
+            return True, "静态接口探活全部404(疑似缺业务前缀)"
+    return False, ""
+
+
+def _all_sample_404(static_rows, page_url, stats, limit=3):
+    """抽样探活静态接口：仅对无副作用的 GET/UNKNOWN 接口发请求，全部 404 才返回 True。"""
+    cfg = stats.get("_cfg") or {}
+    samples = [r for r in static_rows if r[0] in ("GET", "UNKNOWN")][:limit]
+    if not samples:
+        return False
+    got_404 = 0
+    for r in samples:
+        try:
+            with _sem:
+                resp = requests.get(r[1], timeout=min(8, int(cfg.get("request_timeout", 10))),
+                                    verify=False, allow_redirects=False,
+                                    headers={"User-Agent": cfg.get("user_agent", "Mozilla/5.0")})
+            if resp.status_code == 404:
+                got_404 += 1
+            else:
+                return False
+        except Exception:
+            return False
+    return got_404 == len(samples)
 
 
 # ---------------------------------------------------------------- 未授权访问检测
@@ -2077,10 +2561,12 @@ def main():
         target_stats = [s for s in all_stats if s["target"] == target]
         write_csv(os.path.join(target_output, "summary.csv"),
                   ["目标", "打包类型", "外链JS数", "内联JS数", "chunk数",
-                   "静态接口数", "是否动态抓包", "动态接口数", "接口总数", "敏感信息数", "错误信息"],
+                   "静态接口数", "是否动态抓包", "动态接口数", "接口总数", "动态baseURL",
+                   "敏感信息数", "错误信息"],
                   [[s["target"], s["bundles"], s["external_js"], s["inline_js"], s["chunk_js"],
                     s["static_count"], s["dynamic_used"], s["dynamic_count"],
                     s["static_count"] + s["dynamic_count"],
+                    s.get("dynamic_base") or "",
                     len(s.get("_secrets") or []), s["error"]] for s in target_stats])
 
         # 该目标的敏感信息泄露结果
@@ -2105,7 +2591,16 @@ def main():
         # 该目标的未授权检测结果
         unauth_rows = []
         if cfg.get("enable_unauth_scan") and target_rows:
-            unauth_rows = unauth_scan(target, target_rows, cfg)
+            # 动态抓包拿到的登录态 Cookie 可作为"带认证"基准，无需手工填写
+            target_cfg = cfg
+            if not cfg.get("unauth_auth_headers") and target_stats:
+                cookies = target_stats[0].get("_cookies") or []
+                ck = "; ".join("%s=%s" % (c.get("name"), c.get("value")) for c in cookies if c.get("name"))
+                if ck:
+                    target_cfg = dict(cfg)
+                    target_cfg["unauth_auth_headers"] = {"Cookie": ck}
+                    log("  [~] 使用动态获取的登录态 Cookie 做带认证对比: %d 个" % len(cookies))
+            unauth_rows = unauth_scan(target, target_rows, target_cfg)
             if unauth_rows:
                 # 第9列(index 8)是Burp原始报文，仅用于MD报告，CSV只写前8列
                 write_csv(os.path.join(target_output, "unauth_report.csv"),

@@ -201,6 +201,96 @@ function extractViaAst(rootCode) {
   // locals 用于 IIFE/函数体里对"形参"的临时绑定。
   const EVAL_GUARD = new Set();  // 递归防护：防止自引用声明导致无限递归
 
+  // 当前页面源（window.location.origin 等）的占位符，Python 侧会替换为真实 scheme://host:port。
+  // 大量 SPA 用 origin + "/index.php"、origin + "/api" 形式拼 baseURL，静态求值需保留该语义。
+  // PATHNAME/BASEPATH 用于子目录部署：BASE_URL（Vite）= 页面目录，location.pathname = 页面完整路径。
+  const ORIGIN_TOKEN = '{{ORIGIN}}';
+  const LOCATION_TOKENS = {
+    origin: '{{ORIGIN}}',
+    protocol: '{{PROTOCOL}}',
+    host: '{{HOST}}',            // host 含端口
+    hostname: '{{HOSTNAME}}',    // hostname 不含端口
+    pathname: '{{PATHNAME}}',    // 页面完整路径（/app/login）
+  };
+  // 把占位符替换成假值，便于复用"是否URL/路径"的判断
+  const fillTokens = (v) => String(v)
+    .replace(/\{\{ORIGIN\}\}/g, 'http://h.example')
+    .replace(/\{\{PROTOCOL\}\}/g, 'http')
+    .replace(/\{\{HOST\}\}/g, 'h.example')
+    .replace(/\{\{HOSTNAME\}\}/g, 'h.example')
+    .replace(/\{\{PATHNAME\}\}/g, '/page')
+    .replace(/\{\{BASEPATH\}\}/g, '/base/');
+  const isOriginExpr = (n) => {
+    if (!n || n.type !== 'MemberExpression' || n.computed || !n.property || !n.property.name) return false;
+    const prop = n.property.name;
+    if (!LOCATION_TOKENS[prop]) return false;
+    const o = n.object;
+    const isLoc = (x) => x && ((x.type === 'Identifier' &&
+      ['window', 'self', 'top', 'location', 'document', 'globalThis'].includes(x.name)) ||
+      (x.type === 'MemberExpression' && !x.computed && x.property && x.property.name === 'location'));
+    return isLoc(o);
+  };
+  const locationToken = (n) => LOCATION_TOKENS[n.property.name];
+
+  // Vite: import.meta.env.BASE_URL —— 构建期注入的部署基路径（子目录部署时为 "/app/"），
+  // 代表"页面所在目录"，用 {{BASEPATH}} 表示，Python 侧按真实访问路径展开。
+  const isImportMetaEnv = (n, propName) => n && n.type === 'MemberExpression' && !n.computed &&
+    n.property && n.property.name === propName && n.object &&
+    n.object.type === 'MemberExpression' && !n.object.computed && n.object.property &&
+    n.object.property.name === 'env' && n.object.object &&
+    (n.object.object.type === 'MetaProperty' ||
+     (n.object.object.type === 'MemberExpression' && n.object.object.property &&
+      n.object.object.property.name === 'meta'));
+
+  // webpack / qiankun 运行时注入的 publicPath 变量名，静态期等价于"页面部署目录"
+  const RUNTIME_BASEPATH_VARS = ['__INJECTED_PUBLIC_PATH_BY_QIANKUN__', '__webpack_public_path__', '__public_path__'];
+
+  // 非声明式赋值的函数（压缩后常见的 et=()=>{...}）登记表，供命名立即调用还原
+  const fnAssigns = new Map();
+
+  // 标识符 -> 函数节点（用于还原 tt = et() 这类"命名立即调用"）
+  function resolveFnNode(name, scope) {
+    if (fnAssigns.has(name)) return fnAssigns.get(name);
+    if (!scope || typeof scope.getBinding !== 'function') return null;
+    const b = scope.getBinding(name);
+    if (!b || !b.path || !b.path.node) return null;
+    if (b.path.node.type === 'VariableDeclarator' && b.path.node.init) {
+      const init = b.path.node.init;
+      if (init.type === 'ArrowFunctionExpression' || init.type === 'FunctionExpression') {
+        return { node: init, scope: b.path.scope };
+      }
+    }
+    return null;
+  }
+
+  // 求值 IIFE / 命名立即调用：绑定实参 + 预求值函数体内的局部变量声明（let r=location.origin）
+  function evalIife(fnNode, fnScope, argNodes, callScope, locals) {
+    const child = Object.assign({}, locals);
+    fnNode.params.forEach((p, i) => {
+      if (p.type === 'Identifier' && argNodes[i]) {
+        const v = staticEval(argNodes[i], callScope, locals);
+        if (v !== null) child[p.name] = v;
+      }
+    });
+    const body = fnNode.body;
+    if (body.type !== 'BlockStatement') return staticEval(body, fnScope, child);
+    let ret = null;
+    for (const st of body.body) {
+      if (st.type === 'ReturnStatement') { ret = st.argument; break; }
+      // 局部变量声明先静态求值一遍，供后续 return 表达式引用
+      if (st.type === 'VariableDeclaration') {
+        for (const d of st.declarations) {
+          if (d.id && d.id.type === 'Identifier' && d.init) {
+            const v = staticEval(d.init, fnScope, child);
+            if (v !== null) child[d.id.name] = v;
+          }
+        }
+      }
+    }
+    if (!ret) return null;
+    return staticEval(ret, fnScope, child);
+  }
+
   // 沿词法绑定回溯，得到"原始表达式节点"（标识符 -> 其 VariableDeclarator 的 init），返回 {node, scope}
   function resolveNode(node, scope) {
     let cur = node;
@@ -302,16 +392,71 @@ function extractViaAst(rootCode) {
         const c = staticEval(node.consequent, scope, locals);
         const a = staticEval(node.alternate, scope, locals);
         if (c !== null && c === a) return c;
+        // 环境判断（如 port=="3000" ? devUrl : origin+"/index.php"）：
+        // 真实扫描发生在线上环境，优先取"依赖当前页面 origin"的分支，而非写死的开发地址。
+        if (c !== null && a !== null) {
+          const cO = c.indexOf(ORIGIN_TOKEN) >= 0;
+          const aO = a.indexOf(ORIGIN_TOKEN) >= 0;
+          if (aO !== cO) return aO ? a : c;
+        }
+        return null;
+      }
+      // 逻辑运算：baseURL = import.meta.env.BASE_URL || '/'（左值能求值即采用）
+      case 'LogicalExpression': {
+        const l = staticEval(node.left, scope, locals);
+        if (node.operator === '||') {
+          if (l !== null && l !== '' && l !== 'false' && l !== '0') return l;
+          return staticEval(node.right, scope, locals);
+        }
+        if (node.operator === '??') {
+          if (l !== null) return l;
+          return staticEval(node.right, scope, locals);
+        }
+        if (node.operator === '&&') {
+          if (l === null) return null;
+          if (l === '' || l === 'false' || l === '0') return l;
+          return staticEval(node.right, scope, locals);
+        }
         return null;
       }
       // 数组/对象查表：T[0]、tbl["a"]、api.base
       case 'MemberExpression': {
+        // Vite: import.meta.env.BASE_URL -> 页面部署目录
+        if (isImportMetaEnv(node, 'BASE_URL')) return '{{BASEPATH}}';
+        // 微前端/运行时注入的 publicPath（qiankun __INJECTED_PUBLIC_PATH_BY_QIANKUN__、
+        // webpack __webpack_public_path__）：静态期等价于页面部署目录
+        if (node.object && node.object.type === 'Identifier' &&
+            RUNTIME_BASEPATH_VARS.includes(node.object.name) &&
+            node.property && /^(publicPath|public_path|base|baseUrl)$/i.test(node.property.name || '')) {
+          return '{{BASEPATH}}';
+        }
+        // location.origin / window.location.origin / location.hostname 等
+        // 用占位符表示"当前页面的源"，Python 侧会替换为真实 scheme://host:port
+        if (isOriginExpr(node)) return locationToken(node);
+        // 数组下标访问：x.split(":")[2]、arr[0]
+        if (node.computed) {
+          const idx = staticEval(node.property, scope, locals);
+          if (idx !== null && /^\d+$/.test(idx)) {
+            const arr = evalStringList(node.object, scope, locals);
+            if (arr) {
+              const v = arr[parseInt(idx, 10)];
+              return v === undefined ? null : v;
+            }
+          }
+        }
         // 运行时常量池：POOL.url = "/x"; get(POOL.url)  —— 属性在对象字面量之外赋值
         if (node.object.type === 'Identifier' && !node.computed && node.property && node.property.name) {
-          const vn = memberAssigns.get(node.object.name + "." + node.property.name);
-          if (vn) {
-            const v = staticEval(vn, scope, locals);
-            if (v !== null) return v;
+          const key = node.object.name + "." + node.property.name;
+          const vn = memberAssigns.get(key);
+          // 递归防护：压缩代码里存在 a.b = cond ? a.b : ... 这类自引用，直接求值会栈溢出
+          if (vn && !EVAL_GUARD.has(vn)) {
+            EVAL_GUARD.add(vn);
+            try {
+              const v = staticEval(vn, scope, locals);
+              if (v !== null) return v;
+            } finally {
+              EVAL_GUARD.delete(vn);
+            }
           }
         }
         const r = resolveNode(node.object, scope);
@@ -337,24 +482,7 @@ function extractViaAst(rootCode) {
         const c = node.callee;
         // IIFE：立即执行函数 (function(x){return x+"/a"})(base)
         if (c.type === 'FunctionExpression' || c.type === 'ArrowFunctionExpression') {
-          const body = c.body;
-          let ret = null;
-          if (body.type === 'BlockStatement') {
-            for (const st of body.body) {
-              if (st.type === 'ReturnStatement') { ret = st.argument; break; }
-            }
-          } else {
-            ret = body;  // 箭头函数简洁体
-          }
-          if (!ret) return null;
-          const child = Object.assign({}, locals);
-          c.params.forEach((p, i) => {
-            if (p.type === 'Identifier') {
-              const v = staticEval(node.arguments[i], scope, locals);
-              if (v !== null) child[p.name] = v;
-            }
-          });
-          return staticEval(ret, scope, child);
+          return evalIife(c, scope, node.arguments, scope, locals);
         }
         if (c.type === 'Identifier') {
           // atob("L2FwaS9hZG1pbg==")
@@ -362,6 +490,18 @@ function extractViaAst(rootCode) {
             const s = staticEval(node.arguments[0], scope, locals);
             if (s !== null) {
               try { return Buffer.from(s, 'base64').toString('binary'); } catch (e) { return null; }
+            }
+          }
+          // 命名立即调用：const base = getBase(); getBase = () => window.location.origin + "/index.php"
+          if (node.arguments.length <= 3) {
+            const fn = resolveFnNode(c.name, scope);
+            if (fn && !EVAL_GUARD.has(fn.node)) {
+              EVAL_GUARD.add(fn.node);
+              try {
+                return evalIife(fn.node, fn.scope, node.arguments, scope, locals);
+              } finally {
+                EVAL_GUARD.delete(fn.node);
+              }
             }
           }
           return null;
@@ -420,6 +560,8 @@ function extractViaAst(rootCode) {
         return null;
       }
       case 'Identifier': {
+        // 微前端/运行时注入的 publicPath 变量本身：等价于页面部署目录
+        if (RUNTIME_BASEPATH_VARS.includes(node.name)) return '{{BASEPATH}}';
         if (locals && Object.prototype.hasOwnProperty.call(locals, node.name)) return locals[node.name];
         if (!scope || typeof scope.getBinding !== 'function') return null;
         const b = scope.getBinding(node.name);
@@ -451,6 +593,13 @@ function extractViaAst(rootCode) {
   // 统一的 baseURL 登记入口：先过滤 CDN/静态域名，再决定是否加入可信集合
   const addBase = (v, trusted, tag) => {
     if (!v || baseUrls.has(v)) return;
+    // 由 location.origin/hostname 或页面目录（BASE_URL）拼出的 base 必然指向当前站点，视为可信
+    if (/\{\{(?:ORIGIN|HOST|HOSTNAME|PROTOCOL|PATHNAME|BASEPATH)\}\}/.test(v)) {
+      baseUrls.add(v);
+      trustedBaseUrls.add(v);
+      if (tag) process.stderr.write(`[ast] ${tag}: ${v}\n`);
+      return;
+    }
     // 提取host：支持 https://host、http://host、协议相对 //host
     const h = (String(v).match(/^(?:https?:)?\/\/([^\/]+)/i) || [])[1] || '';
     if (h && CDN_HOST.test(h)) return;  // CDN/静态域名直接丢弃
@@ -469,7 +618,15 @@ function extractViaAst(rootCode) {
     let v = litStr(valNode);
     if (v === null) v = staticEval(valNode, scope);
     if (!v || v.length > 300 || /[\s<>"'`]/.test(v)) return;
-    const isUrlOrPath = /^(https?:)?\/\/[^\/]+/i.test(v) || (/^\/[A-Za-z0-9_\-.\/]+$/.test(v) && v !== '/');
+    const vFilled = fillTokens(v);
+    // 相对 base 只接受"像路径"的值（./api、../api、api/v1、api），
+    // 避免把 basePath:"production"、config:"prod" 这类普通枚举值误登记成 baseURL。
+    const REL_PATH_WORD = /^(?:api|rest|ajax|gateway|service|services|admin|openapi|graphql|rpc|backend|v\d+)$/i;
+    const isRelPath = /^\.{0,2}\/?[A-Za-z0-9_\-]+(?:\/[A-Za-z0-9_\-.]+)*\/?$/.test(vFilled)
+      && (vFilled.indexOf('/') >= 0 || REL_PATH_WORD.test(vFilled));
+    const isUrlOrPath = /^(https?:)?\/\/[^\/]+/i.test(vFilled)
+      || (/^\/[A-Za-z0-9_\-.\/]+$/.test(vFilled) && vFilled !== '/')
+      || isRelPath;
 
     // 1. 配置键名（baseURL, apiUrl, endpoint, graphqlUrl, wsUrl 等）-> 可信
     if (BASE_KEY.test(name)) {
@@ -771,6 +928,10 @@ function extractViaAst(rootCode) {
     VariableDeclarator(path) {
       const { id, init } = path.node;
       if (id && id.type === 'Identifier') {
+        // 压缩代码里常见 et=()=>{...} 的裸赋值；先登记，便于后续 tt=et() 还原
+        if (init && (init.type === 'ArrowFunctionExpression' || init.type === 'FunctionExpression')) {
+          if (!fnAssigns.has(id.name)) fnAssigns.set(id.name, { node: init, scope: path.scope });
+        }
         recordBase(id.name, init, path.scope);
         // 检测 SSR 框架注入的全局变量（如：const config = __NUXT__.config）
         if (init && init.type === 'MemberExpression') {
@@ -802,7 +963,13 @@ function extractViaAst(rootCode) {
     },
     AssignmentExpression(path) {
       const { left, right } = path.node;
-      if (left.type === 'Identifier') recordBase(left.name, right, path.scope);
+      if (left.type === 'Identifier') {
+        // 压缩产物常见 et=()=>{...} 裸赋值（无 var/let），登记以便 tt=et() 还原
+        if (right.type === 'ArrowFunctionExpression' || right.type === 'FunctionExpression') {
+          if (!fnAssigns.has(left.name)) fnAssigns.set(left.name, { node: right, scope: path.scope });
+        }
+        recordBase(left.name, right, path.scope);
+      }
       else if (left.type === 'MemberExpression' && !left.computed && left.property) {
         // 运行时常量池：POOL.url = "/x"; 记录 obj.prop -> 右值，供 staticEval 还原 POOL.url
         if (left.object.type === 'Identifier' && left.property.type === 'Identifier') {
@@ -869,25 +1036,33 @@ function extractViaAst(rootCode) {
         if (v && v.startsWith('/')) routePaths.add(v);
       }
     },
-    // 检测 process.env.* 环境变量（如：process.env.VUE_APP_API_URL）
-    // 注意：process.env 的值通常在构建时被替换，但有时会保留为字符串字面量
+    // 检测 process.env.* / import.meta.env.* 环境变量（如：VUE_APP_API_URL、VITE_BASE_URL）
+    // 注意：这些值通常在构建时被替换，但有时会保留为字符串字面量
     MemberExpression(path) {
       const { object, property } = path.node;
       // 检测 process.env.VUE_APP_XXX 或 process.env.VITE_XXX 等
-      if (object.type === 'MemberExpression' && 
+      const isProcessEnv = object.type === 'MemberExpression' && 
           object.object.type === 'Identifier' && 
           object.object.name === 'process' &&
           object.property.type === 'Identifier' &&
           object.property.name === 'env' &&
-          property.type === 'Identifier') {
+          property.type === 'Identifier';
+      // 检测 import.meta.env.VITE_XXX（Vite）
+      const isImportMetaEnvObj = object.type === 'MemberExpression' &&
+          object.property && object.property.name === 'env' &&
+          object.object && (object.object.type === 'MetaProperty' ||
+            (object.object.type === 'MemberExpression' && object.object.property &&
+             object.object.property.name === 'meta')) &&
+          property.type === 'Identifier';
+      if (isProcessEnv || isImportMetaEnvObj) {
         const envName = property.name;
         // 检查变量名是否匹配环境变量模式
         if (ENV_VAR_PATTERN.test(envName)) {
           // 如果父节点是赋值语句，尝试提取值
           const parent = path.parent;
           if (parent && parent.type === 'VariableDeclarator' && parent.init) {
-            const v = litStr(parent.init);
-            if (v && /^(https?:)?\/\/[^\/]+/i.test(v)) addHeuristicBase(v, `从process.env.${envName} 检测到baseURL`);
+            const v = litStr(parent.init) || staticEval(parent.init, path.scope);
+            if (v && /^(https?:)?\/\/[^\/]+/i.test(v)) addHeuristicBase(v, `从${isImportMetaEnvObj ? 'import.meta.env' : 'process.env'}.${envName} 检测到baseURL`);
           }
         }
       }
